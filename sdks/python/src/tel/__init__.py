@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import shutil
+import threading
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -29,6 +30,10 @@ class Provider:
     streaming: bool = True
     tool_calling: bool = True
     structured_output: bool = True
+    region: str | None = None
+    project: str | None = None
+    location: str | None = None
+    api_version: str | None = None
 
     @classmethod
     def openai_compatible(
@@ -76,6 +81,27 @@ class Provider:
         return cls(protocol="anthropic", name="anthropic", base_url=base_url, api_key_env=api_key_env)
 
     @classmethod
+    def cohere(cls, *, base_url: str = "https://api.cohere.com",
+               api_key_env: str | None = "COHERE_API_KEY") -> "Provider":
+        return cls(protocol="cohere", name="cohere", base_url=base_url, api_key_env=api_key_env)
+
+    @classmethod
+    def mistral(cls, *, base_url: str = "https://api.mistral.ai/v1",
+                api_key_env: str | None = "MISTRAL_API_KEY") -> "Provider":
+        return cls(protocol="mistral", name="mistral", base_url=base_url, api_key_env=api_key_env)
+
+    @classmethod
+    def xai(cls, *, base_url: str = "https://api.x.ai/v1",
+            api_key_env: str | None = "XAI_API_KEY") -> "Provider":
+        return cls(protocol="xai", name="xai", base_url=base_url, api_key_env=api_key_env)
+
+    @classmethod
+    def deepseek(cls, *, base_url: str = "https://api.deepseek.com",
+                 api_key_env: str | None = "DEEPSEEK_API_KEY") -> "Provider":
+        return cls(protocol="deepseek", name="deepseek", base_url=base_url, api_key_env=api_key_env,
+                   streaming=True, tool_calling=True, structured_output=False)
+
+    @classmethod
     def gemini(
         cls,
         *,
@@ -83,6 +109,27 @@ class Provider:
         api_key_env: str | None = "GEMINI_API_KEY",
     ) -> "Provider":
         return cls(protocol="gemini", name="gemini", base_url=base_url, api_key_env=api_key_env)
+
+    @classmethod
+    def bedrock(cls, *, region: str | None = None) -> "Provider":
+        """Configure Amazon Bedrock Converse using the AWS credential chain."""
+        return cls(protocol="bedrock", name="bedrock", api_key_env=None, streaming=True,
+                   region=region, tool_calling=True, structured_output=True)
+
+    @classmethod
+    def vertex(cls, *, project: str, location: str = "us-central1",
+               base_url: str | None = None) -> "Provider":
+        """Configure Vertex AI using Google Application Default Credentials."""
+        return cls(protocol="vertex", name="vertex", base_url=base_url or "",
+                   api_key_env=None, streaming=True, project=project, location=location,
+                   tool_calling=True, structured_output=True)
+
+    @classmethod
+    def azure_openai(cls, base_url: str, *, api_key_env: str | None = "AZURE_OPENAI_API_KEY",
+                     api_version: str | None = None) -> "Provider":
+        """Configure Azure OpenAI v1 Chat Completions with api-key auth."""
+        return cls(protocol="azure-openai", name="azure-openai", base_url=base_url,
+                   api_key_env=api_key_env, api_version=api_version)
 
 
 @dataclass(frozen=True)
@@ -128,6 +175,166 @@ class AgentRunError(RuntimeError):
     def __init__(self, message: str, run_id: str | None = None):
         super().__init__(message)
         self.run_id = run_id
+
+
+@dataclass(frozen=True)
+class WorkflowDefinition:
+    """Versioned local handlers for a durable PostgreSQL workflow."""
+    name: str
+    version: str
+    steps: list[Callable[..., Any]]
+
+
+class WorkflowCancellation:
+    """Cooperative cancellation token passed to workflow steps that accept it."""
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    async def wait(self, timeout: float | None = None) -> bool:
+        return await asyncio.to_thread(self._event.wait, timeout)
+
+
+class WorkflowWorker:
+    """Poll a shared tel-ai PostgreSQL queue and execute registered steps."""
+    def __init__(self, definitions: list[WorkflowDefinition], *, lease_seconds: float = 30,
+                 retry_delay_seconds: float = 1, max_attempts: int = 5) -> None:
+        if lease_seconds <= 0 or retry_delay_seconds < 0 or max_attempts <= 0:
+            raise ValueError("lease_seconds and max_attempts must be positive; retry delay cannot be negative")
+        self.definitions = {(item.name, item.version): item for item in definitions}
+        if len(self.definitions) != len(definitions):
+            raise ValueError("workflow name/version pairs must be unique")
+        self.lease_seconds = lease_seconds
+        self.retry_delay_seconds = retry_delay_seconds
+        self.max_attempts = max_attempts
+
+    async def enqueue(self, name: str, version: str, input: Any) -> str:
+        result = await self._command({"action": "enqueue", "name": name, "version": version, "input": input})
+        return result["id"]
+
+    async def get(self, workflow_id: str) -> dict[str, Any]:
+        return await self._command({"action": "get", "id": workflow_id})
+
+    async def cancel(self, workflow_id: str, reason: str | None = None) -> None:
+        await self._command({"action": "cancel", "id": workflow_id, "reason": reason})
+
+    async def retry(self, workflow_id: str) -> None:
+        await self._command({"action": "retry", "id": workflow_id})
+
+    async def run_once(self) -> bool:
+        claim = await self._command({"action": "claim", "lease_millis": int(self.lease_seconds * 1000)})
+        if not claim.get("claimed"):
+            return False
+        run = claim["run"]
+        definition = self.definitions.get((run["name"], run["version"]))
+        if definition is None:
+            await self._commit(run, failure=f"workflow definition {run['name']}@{run['version']} is unavailable", terminal=True)
+            return True
+        if run["step"] >= len(definition.steps):
+            await self._commit(run, done=True)
+            return True
+        previous = run["outputs"][run["step"] - 1] if run["step"] > 0 else None
+        heartbeat_stop = asyncio.Event()
+        heartbeat_error: list[Exception] = []
+        cancellation = WorkflowCancellation()
+        async def heartbeat() -> None:
+            interval = max(0.25, self.lease_seconds / 3)
+            while not heartbeat_stop.is_set():
+                try:
+                    await asyncio.wait_for(heartbeat_stop.wait(), timeout=interval)
+                    return
+                except TimeoutError:
+                    try:
+                        await self._command({"action": "heartbeat", "id": run["id"], "lease_token": run["lease_token"], "lease_millis": int(self.lease_seconds * 1000)})
+                    except Exception as error:
+                        heartbeat_error.append(error)
+                        cancellation.cancel()
+                        return
+        task = asyncio.create_task(heartbeat())
+        failure = ""
+        output: Any = None
+        handler = definition.steps[run["step"]]
+        accepts_cancel = _workflow_step_accepts_cancellation(handler)
+        try:
+            arguments = (run["input"], previous, cancellation) if accepts_cancel else (run["input"], previous)
+            if inspect.iscoroutinefunction(handler):
+                execution = asyncio.create_task(handler(*arguments))
+            else:
+                execution = asyncio.create_task(asyncio.to_thread(handler, *arguments))
+            done, _ = await asyncio.wait({execution, task}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done and heartbeat_error:
+                cancellation.cancel()
+                execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
+                raise RuntimeError("workflow lease heartbeat failed") from heartbeat_error[0]
+            output = await execution
+            json.dumps(output)
+        except asyncio.CancelledError:
+            cancellation.cancel()
+            raise
+        except Exception as error:
+            failure = str(error) or type(error).__name__
+        finally:
+            heartbeat_stop.set()
+            await task
+        if heartbeat_error:
+            raise RuntimeError("workflow lease heartbeat failed") from heartbeat_error[0]
+        await self._commit(run, output=output, done=run["step"] + 1 >= len(definition.steps),
+                           failure=failure, terminal=bool(failure and run["attempts"] >= self.max_attempts))
+        return True
+
+    async def run_forever(self, *, poll_interval: float = 1, stop: asyncio.Event | None = None,
+                          on_error: Callable[[Exception], Any] | None = None) -> None:
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive")
+        stop = stop or asyncio.Event()
+        while not stop.is_set():
+            try:
+                worked = await self.run_once()
+            except Exception as error:
+                if on_error is None:
+                    raise
+                result = on_error(error)
+                if inspect.isawaitable(result):
+                    await result
+                worked = False
+            if not worked:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=poll_interval)
+                except TimeoutError:
+                    pass
+
+    async def _commit(self, run: dict[str, Any], *, output: Any = None, done: bool = False,
+                      failure: str = "", terminal: bool = False) -> None:
+        await self._command({"action": "commit", "id": run["id"], "lease_token": run["lease_token"],
+                             "output": output, "done": done, "failure": failure, "terminal": terminal,
+                             "retry_after_millis": int(self.retry_delay_seconds * 1000)})
+
+    async def _command(self, command: dict[str, Any]) -> dict[str, Any]:
+        executable = Agent._engine_path()
+        if not executable:
+            raise RuntimeError("tel engine not found; install the tel binary or set TEL_BIN")
+        process = await asyncio.create_subprocess_exec(executable, "workflow", stdin=asyncio.subprocess.PIPE,
+                                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdout, stderr = await process.communicate((json.dumps(command) + "\n").encode())
+        if process.returncode != 0:
+            raise RuntimeError(stderr.decode().strip() or "tel workflow command failed")
+        return json.loads(stdout)
+
+
+def _workflow_step_accepts_cancellation(handler: Callable[..., Any]) -> bool:
+    try:
+        parameters = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    positional = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    return len(positional) >= 3 or any(p.kind == p.VAR_POSITIONAL for p in parameters)
 
 
 class FileMemoryStore:
@@ -252,20 +459,123 @@ def load_skills(directory: str | os.PathLike[str]) -> list[Skill]:
         if not resolved_skill_path.is_relative_to(path.parent.resolve()):
             raise ValueError(f"skill file escapes its directory: {path.parent.name!r}")
         with path.open("r", encoding="utf-8") as file:
-            metadata = file.read(8192).split("---", 2)
-        if len(metadata) < 3 or metadata[0].strip():
-            raise ValueError(f"skill {path.parent.name!r} must start with YAML frontmatter")
-        fields: dict[str, str] = {}
-        for line in metadata[1].splitlines():
-            key, separator, value = line.partition(":")
-            if separator:
-                fields[key.strip()] = value.strip().strip("\"'")
-        name, description = fields.get("name", ""), fields.get("description", "")
-        if not name or not description or name in names:
-            raise ValueError(f"skill {path.parent.name!r} needs a unique name and description")
+            header = file.read(65536)
+        name, description = _parse_skill_metadata(header, path.parent.name)
+        if name in names:
+            raise ValueError(f"skill {path.parent.name!r} has a duplicate name")
         names.add(name)
         skills.append(Skill(name, description, path.resolve()))
     return skills
+
+
+def _parse_skill_metadata(content: str, directory_name: str) -> tuple[str, str]:
+    lines = content.replace("\r\n", "\n").splitlines()
+    if len(lines) < 3 or lines[0].strip() != "---":
+        raise ValueError(f"skill {directory_name!r} must start with YAML frontmatter")
+    try:
+        end = next(index for index, line in enumerate(lines[1:], 1) if line.strip() == "---")
+    except StopIteration as error:
+        raise ValueError(f"skill {directory_name!r} has unterminated YAML frontmatter") from error
+    fields: dict[str, str] = {}
+    description_lines: list[str] = []
+    description_style = ""
+    collecting = False
+    for line in lines[1:end]:
+        if collecting:
+            if not line or line.startswith((" ", "\t")):
+                description_lines.append(line.strip())
+                continue
+            fields["description"] = _finish_yaml_block(description_lines, description_style)
+            collecting = False
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key, value = key.strip(), value.strip()
+        if key == "description" and value in (">", ">-", ">+", "|", "|-", "|+"):
+            collecting = True
+            description_style = value[0]
+            description_lines = []
+        elif key in ("name", "description"):
+            fields[key] = _parse_yaml_string(value)
+    if collecting:
+        fields["description"] = _finish_yaml_block(description_lines, description_style)
+    name, description = fields.get("name", ""), fields.get("description", "")
+    name_chars = list(name)
+    valid_name = bool(name_chars) and len(name_chars) <= 64 and name == directory_name and not name.startswith("-") and not name.endswith("-")
+    previous_hyphen = False
+    for char in name_chars:
+        if char == "-":
+            if previous_hyphen:
+                valid_name = False
+            previous_hyphen = True
+        else:
+            if not (char.islower() or char.isdecimal()):
+                valid_name = False
+            previous_hyphen = False
+    if not valid_name:
+        raise ValueError(f"skill name {name!r} must match directory {directory_name!r} and use lowercase letters, numbers, and single hyphens")
+    if not description.strip() or len(description) > 1024:
+        raise ValueError(f"skill {name!r} requires a description of 1 to 1024 characters")
+    return name, description
+
+
+def _parse_yaml_string(value: str) -> str:
+    value = _strip_yaml_comment(value)
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except json.JSONDecodeError:
+            pass
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    return value.strip()
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote = ""
+    escaped = False
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quote = ""
+        elif quote == "'":
+            if char == "'":
+                if index + 1 < len(value) and value[index + 1] == "'":
+                    index += 1
+                else:
+                    quote = ""
+        elif char in ('"', "'"):
+            quote = char
+        elif char == "#" and index > 0 and value[index - 1] in (" ", "\t"):
+            return value[:index].rstrip()
+        index += 1
+    return value.strip()
+
+
+def _finish_yaml_block(lines: list[str], style: str) -> str:
+    if style == "|":
+        return "\n".join(lines).strip()
+    paragraphs: list[str] = []
+    words: list[str] = []
+    for line in lines:
+        if not line:
+            if words:
+                paragraphs.append(" ".join(words))
+                words = []
+        else:
+            words.append(line)
+    if words:
+        paragraphs.append(" ".join(words))
+    return "\n\n".join(paragraphs)
 
 
 class Agent:
@@ -411,6 +721,10 @@ class Agent:
                     "tool_calling": self.provider.tool_calling,
                     "structured_output": self.provider.structured_output,
                 },
+                "region": self.provider.region,
+                "project": self.provider.project,
+                "location": self.provider.location,
+                "api_version": self.provider.api_version,
             },
             "tools": wire_tools,
         }
@@ -655,5 +969,6 @@ def retriever_tool(
 
 __all__ = [
     "Agent", "AgentRunError", "FileMemoryStore", "Provider", "RunResult", "Skill", "Thread", "Tool",
+    "WorkflowDefinition", "WorkflowWorker", "WorkflowCancellation",
     "get_mcp_prompt", "load_skills", "read_mcp_resource", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp",
 ]

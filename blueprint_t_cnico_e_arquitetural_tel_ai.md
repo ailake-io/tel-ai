@@ -1,14 +1,14 @@
-# Blueprint Arquitetural: `tel-ai` — Framework de Agentes de Alta Performance (Open Core)
+# Blueprint Arquitetural: `tel-ai` — Framework Open Source de Agentes
 
 ## Estado local da implementação
 
-Atualizado em 2026-12-03. O workspace contém Engine e API in-process em Go, SDKs Python/Pydantic e TypeScript/Zod, protocolo local JSON-lines, ferramentas executadas no processo do SDK, limites de execução, adaptadores OpenAI-compatible, Anthropic Messages e Gemini Interactions com streaming SSE, traces, `tel trace`, `tel replay` e um runner `tel eval` básico. Também estão implementados memória local por thread, subagentes com limites compartilhados, checkpoints locais retomáveis que preservam resultados de tools concluídas, adapters MCP para tools/resources/prompts, carregamento progressivo de Agent Skills, adapters de retriever/RAG e retry opcional. Há binários Linux amd64 nos SDKs locais e testes unitários dos três ambientes.
+Atualizado em 2026-12-04. O workspace contém Engine e API Go, SDKs Python/TypeScript, OpenAI-compatible, Anthropic, Cohere, Mistral, xAI, DeepSeek, Gemini, Bedrock Converse/ConverseStream, Vertex GenerateContent/streamGenerateContent e Azure OpenAI v1, traces OTLP com spans de run/step/model/tool, evals determinísticas/judge/tools-fixture e fila PostgreSQL de workflows. Os workers Python e TypeScript compartilham a fila com Go e foram exercitados entre si em PostgreSQL local. Também estão implementados memória por thread, checkpoints compartilhados, MCP, Agent Skills, retriever/RAG e retries. Testes de protocolo dos adapters usam respostas simuladas; providers hospedados e collector OTLP remoto ainda precisam de validação com credenciais e serviços reais.
 
-Este documento também registra a arquitetura-alvo. Não estão entregues workflows duráveis distribuídos, exportação OpenTelemetry, runner de evals com judge, releases automatizadas ou validação de providers reais. Os checkpoints locais não garantem execução exactly-once de efeitos externos se o processo cair no meio de uma tool; para esse caso, ferramentas devem ser idempotentes. Os adapters MCP recebem uma sessão criada pelo app; não implementam transportes ou autorização por conta própria. A distribuição está preparada por scripts, mas os pacotes ainda não foram publicados nem validados em matriz limpa de sistemas/arquiteturas.
+O CI valida os runners limpos Linux, macOS e Windows e constrói wheels Python e o pacote npm; a publicação em registries Python/npm não está configurada. Já existem testes de carga concorrente e benchmarks de throughput para workflows PostgreSQL, além de comparação local do Engine Go com referências mínimas em Python e TypeScript. Ainda falta executar um soak test prolongado em infraestrutura representativa, além da validação com providers hospedados e collector OTLP remoto. Os testes de workflow cobrem encerramento real de um worker após claim e retomada quando a lease expira. Checkpoints e workflows não garantem exactly-once para efeitos externos se um processo cair durante uma tool/etapa; handlers devem ser idempotentes. Os adapters MCP recebem uma sessão criada pelo app; não implementam transportes ou autorização por conta própria.
 
 ## 1. Visão Geral do Projeto
 
-O **`tel-ai`** (*Telemetry & Typed Execution Layer for AI*) é um **framework de orquestração de agentes de IA** com núcleo de execução em **Go** e SDKs ergonômicos em **Python** e **TypeScript**, distribuído no modelo **Open Core** (**`tel-ai` Community** + **`tel-ai` Enterprise**).
+O **`tel-ai`** (*Telemetry & Typed Execution Layer for AI*) é um **framework open source de orquestração de agentes de IA**, com núcleo de execução em **Go** e SDKs ergonômicos em **Python** e **TypeScript**. O projeto tem uma única edição, um único repositório e uma única licença: Apache-2.0 para o Engine, os SDKs, o CLI e os módulos mantidos neste projeto.
 
 O objetivo central é superar as principais limitações dos frameworks atuais (como LangChain, LangGraph e CrewAI):
 
@@ -40,7 +40,7 @@ Para garantir que o **`tel-ai`** seja **fácil de usar (DX)**, **altamente perfo
    * *Nível 1 (Rápido):* Agente simples com modelo, instruções, *tools* e schema de saída.
    * *Nível 2 (Controle):* Workflows determinísticos com etapas paralelas, checkpoints, *human-in-the-loop* e políticas de fallback.
    * *Nível 3 (Produção):* *Evals* automatizados no CI, *replay* de execuções, *sandboxing* e políticas corporativas.
-4. **Paridade de API entre Community e Enterprise:** Migrar do **`tel-ai` Community** para o **`tel-ai` Enterprise** **nunca** exige reescrever o código dos agentes — apenas alterar configurações de ambiente/infraestrutura e conectar ao *Control Plane*.
+4. **Produto único:** Recursos atuais e futuros pertencem ao mesmo projeto open source e permanecem utilizáveis sem edição proprietária ou repositório separado.
 5. **Idiomatismo nos SDKs:** Os SDKs em Python (`from tel import ...`) e TypeScript (`@tel-ai/sdk`) devem parecer nativos de seus ecossistemas (Pydantic / *type hints* no Python; Zod / tipos estritos no TypeScript), sem vazar detalhes internos da arquitetura em Go.
 
 ### 2.2 Premissas de Performance e Escalabilidade
@@ -78,7 +78,7 @@ Para garantir que o **`tel-ai`** seja **fácil de usar (DX)**, **altamente perfo
                        Streaming de Eventos & Tool Calls
                                      |
 +------------------------------------v----------------------------------+
-|                   TEL ENGINE CORE (GO - OPEN SOURCE)                  |
+|                     TEL ENGINE CORE (GO - APACHE-2.0)                 |
 |                                                                       |
 |  +--------------------+  +--------------------+  +-----------------+  |
 |  |  Execution Engine  |  |   State & Budget   |  |   Event Bus     |  |
@@ -93,12 +93,13 @@ Para garantir que o **`tel-ai`** seja **fácil de usar (DX)**, **altamente perfo
 +------------|-----------------------|----------------------|-----------+
              |                       |                      |
      +-------v-------+       +-------v-------+      +-------v-------+
-     | Adaptadores   |       |  tel-ai Cloud |      |  Enterprise   |
-     | Community     |       | Control Plane |      |  Security &   |
-     | (SQLite/PG,   |       | (Traces UI,   |      |  Sandboxes    |
-     |  Local, CLI)  |       |  Evals, Diff) |      | (RBAC, DLP)   |
+     | Adaptadores   |       | Ferramentas   |      | Segurança e   |
+     | e storage     |       | de evals e    |      | isolamento    |
+     | locais/remotos|       | observabilidade|     | open source   |
      +---------------+       +---------------+      +---------------+
 ```
+
+Todos esses componentes pertencem ao mesmo repositório e seguem a mesma licença. Serviços hospedados de terceiros podem ser usados como providers, mas não existe um produto tel-ai fechado ou uma funcionalidade reservada a uma edição paga.
 
 ### 3.1 Componentes Principais
 
@@ -175,17 +176,11 @@ console.log(result.traceId);
 
 ---
 
-## 5. Estratégia Open Core: Community vs. Enterprise
+## 5. Licença e distribuição open source
 
-A divisão entre as edições segue o princípio: **`tel-ai` Community resolve 100% da construção e execução eficiente para desenvolvedores; `tel-ai` Enterprise resolve governança, escala, conformidade e operação corporativa.**
+O projeto é distribuído como um único produto sob Apache-2.0. Engine, CLI, APIs Go, SDKs Python/TypeScript, integrações, documentação, exemplos e futuras ferramentas ficam neste repositório. Não existem pacotes, plugins, serviços ou recursos tel-ai reservados a uma edição proprietária.
 
-| Dimensão | `tel-ai` Community (Apache 2.0) | `tel-ai` Enterprise (Comercial) |
-| :--- | :--- | :--- |
-| **Runtime & SDKs** | Engine completo em Go (`tel`) + SDKs Python e TypeScript | Mesmo Engine e SDKs (100% compatível) |
-| **Orquestração** | Agentes, workflows híbridos, execução paralela e *human-in-the-loop* via callbacks/webhooks | Filas distribuídas duráveis, recuperação automática multi-nó e *multi-tenancy* |
-| **Observabilidade & Replay** | Exportação OpenTelemetry (OTel), logs JSON estruturados e *replay* via CLI (`tel replay`) | Interface web centralizada (*Control Plane*), retenção em larga escala, *diff* visual e alertas |
-| **Qualidade (Evals)** | *Runner* de *evals* via CLI (`tel eval`) para CI/CD com datasets locais (YAML/JSON) | Datasets colaborativos, *evals* contínuos em produção (amostragem) e *quality gates* |
-| **Segurança & Governança** | Validação de schemas, *guardrails* básicos (regex/schema) e limites locais | RBAC/SSO (OIDC/SAML), *audit logs* imutáveis, *sandboxing* via microVMs/contêineres, DLP e mascaramento de PII |
+O projeto pode integrar-se a serviços externos, inclusive providers hospedados, mantendo esses serviços como dependências opcionais configuradas pelo usuário. Componentes futuros de observabilidade, governança, segurança ou operação também serão desenvolvidos e distribuídos no mesmo repositório sob Apache-2.0.
 
 ---
 
@@ -207,7 +202,7 @@ tel-ai/
 │   │   ├── events/             # Event Bus, OpenTelemetry e gravação de snapshots
 │   │   ├── guardrails/         # Validação de entrada/saída e políticas
 │   │   └── storage/            # Interfaces e adaptadores (Memory, SQLite, Postgres)
-│   └── pkg/plugin/             # Interfaces públicas para extensões Enterprise
+│   └── pkg/plugin/             # Interfaces públicas para integrações open source
 ├── sdks/
 │   ├── python/                 # Pacote PyPI `tel-ai` (import `tel`)
 │   └── typescript/             # Pacote npm `@tel-ai/sdk`
@@ -220,13 +215,13 @@ tel-ai/
 
 ### Requisitos obrigatórios para competir
 
-Os dois blocos abaixo fazem parte do escopo da edição Community e precisam estar utilizáveis em Python, TypeScript e Go antes de declarar paridade competitiva. A implementação local cobre as capacidades básicas; checkpoints retomáveis, transportes MCP gerenciados e publicação multiplataforma continuam como trabalho de estabilização.
+Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam estar utilizáveis em Python, TypeScript e Go antes de declarar paridade competitiva. A implementação local cobre as capacidades básicas; validação de providers hospedados e publicação em registries continuam como trabalho de estabilização. Os adapters MCP aceitam sessões criadas pelo app e foram validados com clientes oficiais em STDIO e Streamable HTTP; o tel-ai não gerencia conexões nem credenciais MCP.
 
 #### 3. Multiagentes e memória
 
 * Expor delegação como API explícita: agente principal, subagentes, tarefas e resultados tipados, sem exigir que o usuário implemente o protocolo de coordenação.
 * Aplicar limites globais e por subagente para profundidade de delegação, passos, tokens, tempo e concorrência; preservar cancelamento e traces correlacionados entre pai e filhos.
-* Implementado: persistir turnos concluídos e checkpoints locais de execução; retomar reutilizando resultados de tools já salvos. Workflows distribuídos e garantias exactly-once para efeitos externos não fazem parte desta implementação.
+* Implementado: persistir turnos concluídos e checkpoints locais/compartilhados; retomar reutilizando resultados de tools já salvos. Workflows distribuídos usam fila PostgreSQL, leases e etapas versionadas com entrega at-least-once; efeitos externos exigem idempotência.
 * Oferecer memória de conversa local com interface de armazenamento substituível; incluir ao menos um backend local persistente e documentar como integrar armazenamento externo.
 * Validar com testes de delegação, falha/cancelamento, retomada após processo reiniciado e ausência de repetição de efeitos concluídos.
 
@@ -253,35 +248,35 @@ Os dois blocos abaixo fazem parte do escopo da edição Community e precisam est
 
 ### Fase 3: Observabilidade, Replay e Evals (Semanas 5–6)
 
-* Implementar gravação de *snapshots* por execução no SQLite/Postgres local.
+* Implementado: traces locais e exportação OTLP/HTTP por `OTLPTraceStore`, sem conteúdo de prompts por padrão.
 * Criar os comandos de CLI para inspecionar traces (`tel trace`) e reexecutar passos isolados (`tel replay`).
-* Implementar o *runner* de *evals* (`tel eval`) determinísticos e *LLM-as-a-judge* integrável a pipelines de CI.
+* Implementado: runner `tel eval` determinístico e avaliação opcional com judge configurável.
 
-### Fase 4: Segundo SDK e Estabilização Community (Semanas 7–8)
+### Fase 4: Segundo SDK e Estabilização Open Source (Semanas 7–8)
 
 * Desenvolver o segundo SDK garantindo paridade funcional e ergonômica entre `tel` (Python) e `@tel-ai/sdk` (TypeScript).
-* Publicar benchmarks de latência e consumo de memória comparando o *overhead* do `tel-ai` frente a soluções puras em Python/JS.
-* Preparar documentação, guias de início rápido e lançamento público da edição **`tel-ai` Community**.
+* Implementado: benchmarks locais Go/Python/TypeScript para os mesmos cenários determinísticos sem tools e com quatro tools paralelas; as referências Python/TypeScript medem o loop mínimo e não incluem validação, traces ou checkpoints do Engine. O CI executa uma comparação curta e uma carga concorrente PostgreSQL de 2.000 workflows. Instruções para ampliar a execução e rodá-la em servidor dedicado estão em [benchmarks e carga PostgreSQL](docs/benchmarking.md); um soak test prolongado em infraestrutura representativa e comparações com frameworks completos seguem pendentes.
+* Preparar documentação, guias de início rápido e lançamento público do projeto sob Apache-2.0.
 
-### Fase 4.1: Multiagentes, memória e distribuição Community
+### Fase 4.1: Multiagentes, memória e distribuição open source
 
-* Implementado parcialmente: delegação limitada, memória local e retomada persistida em disco. Próximo passo: checkpoint stores compartilhados e workflows distribuídos.
-* Completar integrações de providers prioritários, MCP, matriz de capacidades e validação com endpoints reais.
-* Implementado: adapters para descobrir/chamar tools e acessar resources/prompts de uma sessão MCP fornecida pela aplicação. Próximo passo: validar sessões e transportes versionados STDIO e Streamable HTTP com SDKs oficiais; credenciais e autorização continuam sob controle da aplicação.
-* Implementar descoberta e ativação progressiva de Agent Skills com compatibilidade de `SKILL.md` e proteção contra traversal ao ler referências/recursos.
+* Implementado: delegação limitada, memória local, checkpoints compartilhados PostgreSQL e workflows distribuídos PostgreSQL com leases e retomada por etapas.
+* Adapters implementados para Bedrock Converse/ConverseStream, Vertex GenerateContent/streamGenerateContent e Azure OpenAI v1. Integração com contas reais segue pendente. Ollama e MCP locais estão validados conforme descrito no estado local.
+* Implementado e validado localmente: adapters para descobrir/chamar tools e acessar resources/prompts de sessões criadas pela aplicação. SDKs oficiais Python, TypeScript e Go foram testados via STDIO e Streamable HTTP contra servidores locais; credenciais, autorização e ciclo de vida da conexão continuam sob controle da aplicação.
+* Implementado: descoberta e ativação progressiva de Agent Skills com campos opcionais, descrições YAML quoted/folded, proteção contra traversal e testes usando fixture conforme a especificação aberta `SKILL.md`.
 * Entregar interfaces RAG/vector store e hooks comuns como conectores opcionais, sem dependências obrigatórias no núcleo.
-* Implementado parcialmente: scripts compilam o Engine e preparam wheel Python com tag de plataforma e pacote npm. Próximo passo: automatizar e validar builds/releases em matriz Linux, macOS e Windows, além de publicação dos pacotes e módulo Go.
+* Implementado: GitHub Actions automatiza builds de Engine, wheels Python e pacote npm para Linux, macOS e Windows em amd64/arm64; tags `v*.*.*` anexam os artefatos a um GitHub Release. Smoke tests instalam as wheels e o tarball npm produzidos e executam o Engine empacotado contra provider simulado nos runners Linux/macOS/Windows. Um teste PostgreSQL drena 512 runs com 16 workers; benchmarks medem claim/commit serial e throughput concorrente por quantidade configurável. Próximos passos: soak test prolongado em infraestrutura representativa, validar providers e OTLP remoto com credenciais/serviços reais e configurar publicação em registries Python/npm, se desejada.
 
-### Fase 5: Camada Enterprise (Pós-MVP)
+### Fase 5: Expansão open source (Pós-MVP)
 
-* Desenvolver o *Control Plane* web para visualização de *traces*, gestão de *datasets* de *evals* e governança de prompts.
-* Implementar módulos corporativos plugáveis: RBAC/SSO, *audit logs* assinados, *DLP*/mascaramento de PII e *sandboxing* isolado para execução de ferramentas críticas.
+* Desenvolver ferramentas self-hosted para visualização de *traces*, gestão de *datasets* de *evals* e governança explícita de prompts, no mesmo repositório.
+* Avaliar módulos open source opcionais para controle de acesso, trilhas de auditoria, proteção de dados e isolamento de execução de ferramentas.
 
 ---
 
 ## 8. Critérios de Aceite do MVP
 
-O MVP da versão **`tel-ai` Community** será considerado pronto quando atender aos seguintes critérios objetivos:
+O MVP do **`tel-ai`** será considerado pronto quando atender aos seguintes critérios objetivos:
 
 1. **Simplicidade:** Criar e executar um agente com 2 ferramentas tipadas e saída estruturada em **menos de 30 linhas** tanto em Python (`from tel import ...`) quanto em TypeScript (`@tel-ai/sdk`).
 2. **Performance:** *Overhead* próprio do *Engine* `tel` (excluindo tempo de rede/LLM) inferior a **5 ms por turno** em execução local.

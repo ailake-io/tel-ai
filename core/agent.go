@@ -67,6 +67,7 @@ type RunResult struct {
 type Event struct {
 	RunID     string          `json:"run_id"`
 	Type      string          `json:"type"`
+	Timestamp time.Time       `json:"timestamp,omitempty"`
 	Step      uint32          `json:"step,omitempty"`
 	Text      string          `json:"text,omitempty"`
 	Tool      string          `json:"tool,omitempty"`
@@ -264,6 +265,9 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 	}
 	var eventMu sync.Mutex
 	emit := func(event Event) {
+		if event.Timestamp.IsZero() {
+			event.Timestamp = time.Now().UTC()
+		}
 		eventMu.Lock()
 		trace.Events = append(trace.Events, event)
 		if checkpoint != nil {
@@ -484,19 +488,33 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 }
 
 func (a *Agent) generate(ctx context.Context, request providers.Request, onEvent func(Event), runID string) (providers.Response, error) {
+	if onEvent != nil {
+		onEvent(Event{RunID: runID, Type: "model.request.started"})
+	}
+	var response providers.Response
+	var err error
 	if !a.config.Stream {
-		return a.config.Provider.Generate(ctx, request)
-	}
-	streamer, ok := a.config.Provider.(providers.StreamProvider)
-	if !ok {
-		return providers.Response{}, fmt.Errorf("provider %q declares streaming but does not implement it", a.config.Provider.Name())
-	}
-	return streamer.Stream(ctx, request, func(chunk providers.Chunk) error {
-		if onEvent != nil && chunk.TextDelta != "" {
-			onEvent(Event{RunID: runID, Type: "text.delta", Text: chunk.TextDelta})
+		response, err = a.config.Provider.Generate(ctx, request)
+	} else {
+		streamer, ok := a.config.Provider.(providers.StreamProvider)
+		if !ok {
+			return providers.Response{}, fmt.Errorf("provider %q declares streaming but does not implement it", a.config.Provider.Name())
 		}
-		return nil
-	})
+		response, err = streamer.Stream(ctx, request, func(chunk providers.Chunk) error {
+			if onEvent != nil && chunk.TextDelta != "" {
+				onEvent(Event{RunID: runID, Type: "text.delta", Text: chunk.TextDelta})
+			}
+			return nil
+		})
+	}
+	if onEvent != nil {
+		if err != nil {
+			onEvent(Event{RunID: runID, Type: "model.request.failed", Error: err.Error()})
+		} else {
+			onEvent(Event{RunID: runID, Type: "model.request.completed", Usage: response.Usage})
+		}
+	}
+	return response, err
 }
 
 func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, calls []providers.ToolCall, onEvent func(Event), checkpoint *RunCheckpoint) ([]providers.Message, error) {

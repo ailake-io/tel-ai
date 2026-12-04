@@ -23,7 +23,7 @@ const result = await agent.run('Como está o tempo em São Paulo?');
 console.log(result.output, result.traceId);
 ```
 
-Use `Provider.anthropic()` para Anthropic Messages, `Provider.gemini()` para Gemini Interactions, `Provider.openRouter()` para OpenRouter ou `Provider.openAICompatible({ baseURL })` para OpenAI, gateways e servidores locais. OpenRouter usa `OPENROUTER_API_KEY`; os outros padrões são `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` e `OPENAI_API_KEY`. Defina `TEL_BIN` para usar um Engine próprio. `stream: true` emite deltas em `onEvent`; o provider OpenAI-compatible aceita capacidades específicas do endpoint.
+Use `Provider.anthropic()` para Anthropic Messages, `Provider.cohere()` para Cohere Chat v2, `Provider.gemini()` para Gemini Interactions, `Provider.bedrock({ region })` para Bedrock, `Provider.vertex({ project, location })` para Vertex AI e `Provider.azureOpenAI({ baseURL })` para Azure OpenAI v1. Bedrock usa a cadeia padrão AWS; Vertex usa Application Default Credentials; Azure lê `AZURE_OPENAI_API_KEY`; Cohere lê `COHERE_API_KEY`. `Provider.openRouter()` e `Provider.openAICompatible({ baseURL })` cobrem OpenAI, gateways e servidores locais. Defina `TEL_BIN` para usar um Engine próprio. `stream: true` emite deltas nos providers que oferecem streaming; o provider OpenAI-compatible aceita capacidades específicas do endpoint.
 
 ## Threads, subagentes, MCP e skills
 

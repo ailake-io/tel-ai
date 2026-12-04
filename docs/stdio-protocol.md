@@ -42,7 +42,7 @@ O SDK escreve uma linha com estes campos:
 }
 ```
 
-O schema de saída e cada ferramenta são serializados como JSON Schema. A chave da API é indicada pelo nome da variável de ambiente (`api_key_env`), nunca pelo seu valor.
+O schema de saída e cada ferramenta são serializados como JSON Schema. A chave da API é indicada pelo nome da variável de ambiente (`api_key_env`), nunca pelo seu valor. Providers `bedrock` e `vertex` usam a cadeia de credenciais padrão da AWS e Google Application Default Credentials. Por exemplo: `{"type":"bedrock","region":"us-east-1"}` ou `{"type":"vertex","project":"gcp-project-id","location":"us-central1"}`.
 
 `history` é opcional e contém somente mensagens concluídas. A memória de threads dos SDKs acrescenta a nova troca depois de uma execução bem-sucedida. `max_delegation_depth` limita a profundidade total de subagentes. `max_retries` conta tentativas adicionais e só deve ser usado com limites explícitos; o Engine aceita no máximo nove. Retry de streaming ocorre somente antes do primeiro fragmento de texto. `resume_run_id` retoma um checkpoint existente; o Engine usa o input e histórico persistidos e rejeita mudanças de modelo, provider, instruções ou schemas/ferramentas. O `thread_id` associa checkpoints criados por `thread.run()` à thread correspondente.
 
@@ -70,11 +70,15 @@ Chamadas independentes podem chegar antes das respostas anteriores; SDKs devem a
 
 ## Conclusão
 
-O Engine envia eventos (`run.started`, `run.resumed`, `step.started`, `tool.started`, `tool.completed` e `run.completed`) e uma linha final `result` com `run_id`, saída, passos e uso. Em caso de falha, envia `run.failed` e encerra com código de saída diferente de zero. O ID vem em `run.started` e é preservado em `AgentRunError` nos SDKs quando uma execução interrompida pode ser retomada.
+O Engine envia eventos (`run.started`, `run.resumed`, `step.started`, `model.request.*`, `tool.started`, `tool.completed` e `run.completed`), cada um com `timestamp` UTC, e uma linha final `result` com `run_id`, saída, passos e uso. Em caso de falha, envia `run.failed` e encerra com código de saída diferente de zero. O ID vem em `run.started` e é preservado em `AgentRunError` nos SDKs quando uma execução interrompida pode ser retomada.
 
 ## Retomada
 
-O Engine grava checkpoints em `.tel/runs/checkpoints` (ou sob `TEL_TRACE_DIR`), com arquivos privados e substituição atômica. A retomada reutiliza resultados salvos de tools concluídas e executa as chamadas ainda pendentes. Se o processo cair durante uma tool, essa chamada pode ser repetida; tools com efeitos externos devem aceitar idempotência quando possível. O checkpoint persiste mensagens e resultados de tools para a recuperação local, então proteja a pasta como dado sensível.
+Por padrão, o Engine grava checkpoints em `.tel/runs/checkpoints` (ou sob `TEL_TRACE_DIR`), com arquivos privados e substituição atômica. `TEL_DATABASE_URL` seleciona o backend PostgreSQL compartilhado. A retomada reutiliza resultados salvos de tools concluídas e executa as chamadas ainda pendentes. Se o processo cair durante uma tool, essa chamada pode ser repetida; tools com efeitos externos devem aceitar idempotência quando possível.
+
+Defina `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` para exportar spans também via OTLP/HTTP. As variáveis `OTEL_EXPORTER_OTLP_ENDPOINT` e `OTEL_EXPORTER_OTLP_HEADERS` também são aceitas. O exporter omite inputs, prompts, outputs e conteúdo de tools.
+
+O subcomando `tel workflow` lê uma linha JSON por stdin e escreve a resposta JSON em stdout. Ações suportadas pelos workers SDK são `enqueue`, `claim`, `heartbeat`, `commit` e `get`; todas requerem `TEL_DATABASE_URL` apontando para PostgreSQL.
 
 ## MCP, Skills e recuperação
 

@@ -4,8 +4,9 @@ import os
 import tempfile
 import unittest
 from unittest.mock import patch
+from pathlib import Path
 
-from tel import Agent, AgentRunError, FileMemoryStore, Provider, RunResult, get_mcp_prompt, load_skills, read_mcp_resource, retriever_tool, subagent_tool, tool, tools_from_mcp
+from tel import Agent, AgentRunError, FileMemoryStore, Provider, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, read_mcp_resource, retriever_tool, subagent_tool, tool, tools_from_mcp
 
 
 class SDKTests(unittest.TestCase):
@@ -67,6 +68,87 @@ class SDKTests(unittest.TestCase):
         gemini = Provider.gemini()
         self.assertEqual((anthropic.protocol, anthropic.api_key_env), ("anthropic", "ANTHROPIC_API_KEY"))
         self.assertEqual((gemini.protocol, gemini.api_key_env), ("gemini", "GEMINI_API_KEY"))
+
+    def test_azure_bedrock_vertex_helpers(self):
+        azure = Provider.azure_openai("https://resource.openai.azure.com/openai/v1")
+        self.assertEqual((azure.protocol, azure.api_key_env), ("azure-openai", "AZURE_OPENAI_API_KEY"))
+        self.assertTrue(Provider.bedrock().streaming)
+        self.assertTrue(Provider.vertex(project="project").streaming)
+        self.assertEqual(Provider.cohere().api_key_env, "COHERE_API_KEY")
+        self.assertEqual(Provider.mistral().api_key_env, "MISTRAL_API_KEY")
+        self.assertEqual(Provider.xai().base_url, "https://api.x.ai/v1")
+        self.assertEqual(Provider.deepseek().api_key_env, "DEEPSEEK_API_KEY")
+        self.assertFalse(Provider.deepseek().structured_output)
+
+    def test_durable_workflow_worker_runs_versioned_steps(self):
+        class FakeWorker(WorkflowWorker):
+            def __init__(self):
+                super().__init__([WorkflowDefinition("invoice", "v1", [lambda value, previous: {"amount": value["amount"]}, lambda value, previous: {"total": previous["amount"] + 2}])])
+                self.claims = [
+                    {"claimed": True, "run": {"id": "r1", "name": "invoice", "version": "v1", "step": 0, "attempts": 1, "input": {"amount": 5}, "outputs": [], "lease_token": "l1"}},
+                    {"claimed": True, "run": {"id": "r1", "name": "invoice", "version": "v1", "step": 1, "attempts": 1, "input": {"amount": 5}, "outputs": [{"amount": 5}], "lease_token": "l2"}},
+                ]
+                self.commits = []
+
+            async def _command(self, command):
+                if command["action"] == "claim":
+                    return self.claims.pop(0)
+                if command["action"] == "commit":
+                    self.commits.append(command)
+                    return {"ok": True}
+                raise AssertionError(command)
+
+        async def exercise():
+            worker = FakeWorker()
+            self.assertTrue(await worker.run_once())
+            self.assertTrue(await worker.run_once())
+            return worker
+
+        worker = asyncio.run(exercise())
+        self.assertEqual(worker.commits[0]["output"], {"amount": 5})
+        self.assertFalse(worker.commits[0]["done"])
+        self.assertEqual(worker.commits[1]["output"], {"total": 7})
+        self.assertTrue(worker.commits[1]["done"])
+
+    def test_workflow_worker_exposes_cancel_and_retry(self):
+        async def exercise():
+            worker = WorkflowWorker([])
+            actions = []
+            async def command(payload):
+                actions.append(payload)
+                return {"ok": True}
+            worker._command = command
+            await worker.cancel("run-1", "stop")
+            await worker.retry("run-2")
+            return actions
+        actions = asyncio.run(exercise())
+        self.assertEqual(actions, [
+            {"action": "cancel", "id": "run-1", "reason": "stop"},
+            {"action": "retry", "id": "run-2"},
+        ])
+
+    def test_workflow_lease_loss_signals_a_cooperative_python_step(self):
+        observed = []
+        async def step(_input, _previous, cancellation):
+            observed.append(cancellation)
+            await cancellation.wait()
+            return {"cancelled": True}
+
+        class FakeWorker(WorkflowWorker):
+            async def _command(self, command):
+                if command["action"] == "claim":
+                    return {"claimed": True, "run": {"id": "r1", "name": "wait", "version": "v1", "step": 0, "attempts": 1, "input": None, "outputs": [], "lease_token": "l1"}}
+                if command["action"] == "heartbeat":
+                    raise RuntimeError("workflow lease lost")
+                raise AssertionError(command)
+
+        async def exercise():
+            worker = FakeWorker([WorkflowDefinition("wait", "v1", [step])], lease_seconds=0.3)
+            with self.assertRaisesRegex(RuntimeError, "workflow lease heartbeat failed"):
+                await worker.run_once()
+
+        asyncio.run(exercise())
+        self.assertTrue(observed[0].cancelled)
 
     def test_openrouter_helper_sets_compatible_endpoint_and_key(self):
         provider = Provider.openrouter()
@@ -282,6 +364,29 @@ class SDKTests(unittest.TestCase):
             self.assertEqual(skills[0].read_resource("references/style.md"), "Keep the language direct.")
             with self.assertRaises(ValueError):
                 skills[0].read_resource("../../outside.txt")
+
+    def test_skills_accept_spec_fixture_with_optional_yaml_metadata(self):
+        root = Path(__file__).resolve().parents[3] / "testdata" / "agent-skills"
+        skills = load_skills(root)
+        self.assertEqual(len(skills), 2)
+        by_name = {skill.name: skill for skill in skills}
+        self.assertIn("Use when working with PDF documents", by_name["pdf-processing"].description)
+        self.assertEqual(
+            by_name["literal-description"].description,
+            "Preserve the first instruction sentence.\nKeep the second sentence on its own line.",
+        )
+        self.assertIn("searchable", by_name["pdf-processing"].read_resource("references/REFERENCE.md"))
+
+    def test_skills_accept_quoted_description_and_crlf_frontmatter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill_dir = Path(directory) / "quoted-description"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_bytes(
+                b'---\r\nname: quoted-description\r\ndescription: "Keep # inside the quoted value" # trailing comment\r\nmetadata:\r\n  author: fixture\r\n---\r\nInstructions.\r\n'
+            )
+            skills = load_skills(directory)
+            self.assertEqual(len(skills), 1)
+            self.assertEqual(skills[0].description, "Keep # inside the quoted value")
 
     def test_retriever_tool_bounds_search_results(self):
         calls = []

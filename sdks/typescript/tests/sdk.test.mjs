@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Agent, FileMemoryStore, Provider, getMCPprompt, loadSkills, readMCPResource, retrieverTool, subagentTool, tool, toolsFromMCP } from '../dist/index.js';
+import { Agent, FileMemoryStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, readMCPResource, retrieverTool, subagentTool, tool, toolsFromMCP } from '../dist/index.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 
 test('tools expose Zod schemas for typed argument validation', () => {
@@ -33,6 +34,55 @@ test('Agent validates positive runtime limits', () => {
   assert.equal(openRouter.name, 'openrouter');
   assert.equal(openRouter.baseURL, 'https://openrouter.ai/api/v1');
   assert.equal(openRouter.apiKeyEnv, 'OPENROUTER_API_KEY');
+  assert.equal(Provider.azureOpenAI({ baseURL: 'https://resource.openai.azure.com/openai/v1' }).apiKeyEnv, 'AZURE_OPENAI_API_KEY');
+  assert.equal(Provider.cohere().apiKeyEnv, 'COHERE_API_KEY');
+  assert.equal(Provider.mistral().apiKeyEnv, 'MISTRAL_API_KEY');
+  assert.equal(Provider.xai().baseURL, 'https://api.x.ai/v1');
+  assert.equal(Provider.deepseek().apiKeyEnv, 'DEEPSEEK_API_KEY');
+  assert.equal(Provider.deepseek().capabilities.structured_output, false);
+  assert.equal(Provider.bedrock().capabilities.streaming, true);
+  assert.equal(Provider.vertex({ project: 'project' }).capabilities.streaming, true);
+});
+
+test('durable workflow worker executes versioned steps and commits outputs', async () => {
+  const worker = new WorkflowWorker([{ name: 'sum', version: 'v1', steps: [
+    (input) => ({ value: input.value }),
+    (_input, previous) => ({ total: previous.value + 2 }),
+  ] }]);
+  const claims = [
+    { claimed: true, run: { id: 'r1', name: 'sum', version: 'v1', step: 0, attempts: 1, input: { value: 5 }, outputs: [], lease_token: 'l1' } },
+    { claimed: true, run: { id: 'r1', name: 'sum', version: 'v1', step: 1, attempts: 1, input: { value: 5 }, outputs: [{ value: 5 }], lease_token: 'l2' } },
+  ];
+  const commits = [];
+  worker.command = async (payload) => payload.action === 'claim' ? claims.shift() : (commits.push(payload), { ok: true });
+  assert.equal(await worker.runOnce(), true);
+  assert.equal(await worker.runOnce(), true);
+  assert.deepEqual(commits.map((entry) => entry.output), [{ value: 5 }, { total: 7 }]);
+  assert.equal(commits[1].done, true);
+});
+
+test('workflow worker exposes cancel and retry actions', async () => {
+  const worker = new WorkflowWorker([]);
+  const actions = [];
+  worker.command = async (payload) => (actions.push(payload), { ok: true });
+  await worker.cancel('run-1', 'stop');
+  await worker.retry('run-2');
+  assert.deepEqual(actions, [{ action: 'cancel', id: 'run-1', reason: 'stop' }, { action: 'retry', id: 'run-2' }]);
+});
+
+test('workflow lease loss aborts a cooperative TypeScript step', async () => {
+  let observedSignal;
+  const worker = new WorkflowWorker([{ name: 'wait', version: 'v1', steps: [(_input, _previous, signal) => {
+    observedSignal = signal;
+    return new Promise((resolve) => signal.addEventListener('abort', () => resolve({ cancelled: true }), { once: true }));
+  }] }], { leaseSeconds: 0.3 });
+  worker.command = async (payload) => {
+    if (payload.action === 'claim') return { claimed: true, run: { id: 'r1', name: 'wait', version: 'v1', step: 0, attempts: 1, input: null, outputs: [], lease_token: 'l1' } };
+    if (payload.action === 'heartbeat') throw new Error('workflow lease lost');
+    throw new Error(`unexpected ${payload.action}`);
+  };
+  await assert.rejects(worker.runOnce(), /workflow lease heartbeat failed/);
+  assert.equal(observedSignal.aborted, true);
 });
 
 test('thread persists bounded conversation history', async () => {
@@ -154,6 +204,30 @@ test('Agent Skills load metadata progressively and confine references', () => {
     assert.match(agent.config.instructions, /summarize: Summarize reports/);
     assert.equal(skills[0].readResource('references/style.md'), 'Keep the language direct.');
     assert.throws(() => skills[0].readResource('../../outside.txt'), /inside its skill directory/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Agent Skills accept spec fixture with optional YAML metadata', () => {
+  const directory = join(dirname(fileURLToPath(import.meta.url)), '../../../testdata/agent-skills');
+  const skills = loadSkills(directory);
+  assert.equal(skills.length, 2);
+  const byName = new Map(skills.map((skill) => [skill.name, skill]));
+  assert.match(byName.get('pdf-processing').description, /Use when working with PDF documents/);
+  assert.equal(byName.get('literal-description').description, 'Preserve the first instruction sentence.\nKeep the second sentence on its own line.');
+  assert.match(byName.get('pdf-processing').readResource('references/REFERENCE.md'), /searchable/);
+});
+
+test('Agent Skills accept quoted descriptions and CRLF frontmatter', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-skill-crlf-'));
+  try {
+    const skillDirectory = join(directory, 'quoted-description');
+    mkdirSync(skillDirectory);
+    writeFileSync(join(skillDirectory, 'SKILL.md'), Buffer.from('---\r\nname: quoted-description\r\ndescription: "Keep # inside the quoted value" # trailing comment\r\nmetadata:\r\n  author: fixture\r\n---\r\nInstructions.\r\n'));
+    const skills = loadSkills(directory);
+    assert.equal(skills.length, 1);
+    assert.equal(skills[0].description, 'Keep # inside the quoted value');
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

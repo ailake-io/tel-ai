@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +23,8 @@ type CompatibleConfig struct {
 	APIKey       string
 	HTTPClient   *http.Client
 	Capabilities Capabilities
+	APIKeyHeader string
+	APIVersion   string
 }
 
 // NewOpenRouter creates an OpenRouter provider using its OpenAI-compatible
@@ -48,6 +51,7 @@ type OpenAICompatible struct {
 	apiKey       string
 	client       *http.Client
 	capabilities Capabilities
+	apiKeyHeader string
 }
 
 func NewOpenAICompatible(config CompatibleConfig) (*OpenAICompatible, error) {
@@ -62,12 +66,24 @@ func NewOpenAICompatible(config CompatibleConfig) (*OpenAICompatible, error) {
 	if client == nil {
 		client = &http.Client{Transport: http.DefaultTransport, Timeout: 2 * time.Minute}
 	}
+	endpoint := baseURL + "/chat/completions"
+	if config.APIVersion != "" {
+		parsed, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, err
+		}
+		query := parsed.Query()
+		query.Set("api-version", config.APIVersion)
+		parsed.RawQuery = query.Encode()
+		endpoint = parsed.String()
+	}
 	return &OpenAICompatible{
 		name:         config.Name,
-		endpoint:     baseURL + "/chat/completions",
+		endpoint:     endpoint,
 		apiKey:       config.APIKey,
 		client:       client,
 		capabilities: config.Capabilities,
+		apiKeyHeader: config.APIKeyHeader,
 	}, nil
 }
 
@@ -313,7 +329,11 @@ func (p *OpenAICompatible) do(ctx context.Context, body []byte) (*http.Response,
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	if p.apiKey != "" {
-		httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+		if p.apiKeyHeader != "" {
+			httpRequest.Header.Set(p.apiKeyHeader, p.apiKey)
+		} else {
+			httpRequest.Header.Set("Authorization", "Bearer "+p.apiKey)
+		}
 	}
 	response, err := p.client.Do(httpRequest)
 	if err != nil {
