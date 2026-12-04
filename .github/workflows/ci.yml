@@ -196,7 +196,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: tel-ai-distributions-${{ github.ref_name }}
+          name: tel-ai-distributions-${{ github.run_id }}
           path: dist/release/
           if-no-files-found: error
           retention-days: 30
@@ -211,7 +211,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: tel-ai-distributions-${{ github.ref_name }}
+          name: tel-ai-distributions-${{ github.run_id }}
           path: dist/release
       - name: Create or update GitHub Release
         env:
