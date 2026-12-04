@@ -86,13 +86,13 @@ GitHub Actions testa Go, Python e TypeScript em pushes e pull requests para `mai
 
 Os builds de release usam Go com `CGO_ENABLED=0` para manter os Engines independentes de bibliotecas nativas do sistema. As wheels Linux usam a tag `manylinux_2_17`; CI instala os artefatos gerados e executa o Engine empacotado em Linux, macOS e Windows. A pasta `.tel/runs` contém os traces locais.
 
-Os benchmarks medem o loop sem tools, uma execução com quatro tools paralelas e, com `TEL_TEST_DATABASE_URL`, o ciclo claim/commit de workflows PostgreSQL com workers concorrentes. O CI mede o Engine com provider fixture, roda uma carga concorrente de 2.000 workflows e compara o Go com referências mínimas em Python e TypeScript. Para gerar a tabela comparativa local:
+Os benchmarks medem o loop sem tools, uma execução com quatro tools paralelas e, com `TEL_TEST_DATABASE_URL`, o ciclo claim/commit de workflows PostgreSQL com workers concorrentes. O CI mede o Engine com provider fixture, roda uma carga concorrente de 2.000 workflows e compara o Go com referências mínimas em Python e TypeScript. Os comandos para comparação entre linguagens e para ampliar a carga PostgreSQL, inclusive em um servidor dedicado, estão em [benchmarks e carga PostgreSQL](docs/benchmarking.md). Para gerar a tabela comparativa local:
 
 ```sh
 python3 scripts/compare-agent-benchmarks.py --iterations 10000 --warmup 1000
 ```
 
-As referências Python/TypeScript usam as mesmas respostas e payloads JSON determinísticos, sem rede ou inferência. Elas modelam somente o loop mínimo de mensagens/tools; não implementam validação, traces ou checkpoints do Engine. Para medir throughput sustentado do PostgreSQL por mais tempo:
+As referências Python/TypeScript usam as mesmas respostas e payloads JSON determinísticos, sem rede ou inferência. Elas modelam somente o loop mínimo de mensagens/tools; não implementam validação, traces ou checkpoints do Engine. Para uma execução de throughput PostgreSQL maior que a carga curta do CI:
 
 ```sh
 TEL_TEST_DATABASE_URL='postgres://tel:tel-test@localhost:5432/tel_test?sslmode=disable' go test -run '^$' -bench '^BenchmarkPostgresWorkflowConcurrentWorkers$' -benchtime=5000x ./core
