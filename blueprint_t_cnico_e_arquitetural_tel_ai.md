@@ -255,7 +255,7 @@ Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam es
 ### Fase 4: Segundo SDK e Estabilização Open Source (Semanas 7–8)
 
 * Desenvolver o segundo SDK garantindo paridade funcional e ergonômica entre `tel` (Python) e `@tel-ai/sdk` (TypeScript).
-* Implementado: benchmarks locais do loop Go sem tools, com tools paralelas e do claim/commit PostgreSQL; CI executa medições curtas para detectar regressões grosseiras. Comparações completas com soluções puras em Python/JS ainda precisam ser coletadas e documentadas.
+* Implementado: benchmarks locais Go/Python/TypeScript para os mesmos cenários determinísticos sem tools e com quatro tools paralelas; as referências Python/TypeScript medem o loop mínimo e não incluem validação, traces ou checkpoints do Engine. O CI executa uma comparação curta e inclui carga concorrente PostgreSQL por três segundos; medições de produção e comparações com frameworks completos seguem fora deste escopo.
 * Preparar documentação, guias de início rápido e lançamento público do projeto sob Apache-2.0.
 
 ### Fase 4.1: Multiagentes, memória e distribuição open source
@@ -265,7 +265,7 @@ Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam es
 * Implementado e validado localmente: adapters para descobrir/chamar tools e acessar resources/prompts de sessões criadas pela aplicação. SDKs oficiais Python, TypeScript e Go foram testados via STDIO e Streamable HTTP contra servidores locais; credenciais, autorização e ciclo de vida da conexão continuam sob controle da aplicação.
 * Implementado: descoberta e ativação progressiva de Agent Skills com campos opcionais, descrições YAML quoted/folded, proteção contra traversal e testes usando fixture conforme a especificação aberta `SKILL.md`.
 * Entregar interfaces RAG/vector store e hooks comuns como conectores opcionais, sem dependências obrigatórias no núcleo.
-* Implementado: GitHub Actions automatiza builds de Engine, wheels Python e pacote npm para Linux, macOS e Windows em amd64/arm64; tags `v*.*.*` anexam os artefatos a um GitHub Release. Smoke tests instalam as wheels e o tarball npm produzidos e executam o Engine empacotado contra provider simulado nos runners Linux/macOS/Windows. Um teste PostgreSQL drena 96 runs com oito workers e o benchmark mede claim/commit. Próximos passos: testes de carga prolongados, validar providers e OTLP remoto com credenciais/serviços reais e configurar publicação em registries Python/npm, se desejada.
+* Implementado: GitHub Actions automatiza builds de Engine, wheels Python e pacote npm para Linux, macOS e Windows em amd64/arm64; tags `v*.*.*` anexam os artefatos a um GitHub Release. Smoke tests instalam as wheels e o tarball npm produzidos e executam o Engine empacotado contra provider simulado nos runners Linux/macOS/Windows. Um teste PostgreSQL drena 512 runs com 16 workers; benchmarks medem claim/commit serial e throughput concorrente por janela configurável. Próximos passos: soak tests longos em infraestrutura representativa, validar providers e OTLP remoto com credenciais/serviços reais e configurar publicação em registries Python/npm, se desejada.
 
 ### Fase 5: Expansão open source (Pós-MVP)
 

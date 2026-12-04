@@ -45,8 +45,28 @@ jobs:
       - name: Verify eval runner executes deterministic tools
         run: go test ./core/cmd/tel -run '^TestEvalRunsDatasetWithMockTool$' -count=1
       - name: Benchmark agent and PostgreSQL workflow paths
-        run: go test -run '^$' -bench '^(BenchmarkAgentRun|BenchmarkPostgresWorkflow)' -benchtime=10x -benchmem ./core
+        run: go test -run '^$' -bench '^(BenchmarkAgentRun(NoTools|WithParallelTools)|BenchmarkPostgresWorkflowClaimCommit)$' -benchtime=10x -benchmem ./core
+      - name: Sustain concurrent PostgreSQL workflow load
+        run: go test -run '^$' -bench '^BenchmarkPostgresWorkflowConcurrentWorkers$' -benchtime=2000x ./core
       - run: go vet ./...
+
+  benchmark-comparison:
+    name: Compare Go, Python, and TypeScript baselines
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Run deterministic in-memory comparison
+        run: python scripts/compare-agent-benchmarks.py --iterations 2000 --warmup 250
 
   python:
     name: Python ${{ matrix.python-version }}

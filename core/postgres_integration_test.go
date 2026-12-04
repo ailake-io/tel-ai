@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,8 +75,8 @@ func testPostgresStore(t testing.TB) *PostgresStore {
 func TestPostgresWorkersDrainQueueConcurrently(t *testing.T) {
 	store := testPostgresStore(t)
 	ctx := context.Background()
-	const jobs = 96
-	const workers = 8
+	const jobs = 512
+	const workers = 16
 	for i := 0; i < jobs; i++ {
 		if _, err := store.Enqueue(ctx, "load-test", "v1", json.RawMessage(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
 			t.Fatal(err)
@@ -153,6 +154,72 @@ func BenchmarkPostgresWorkflowClaimCommit(b *testing.B) {
 		}
 	}
 	b.ReportMetric(1, "completed-workflows/op")
+}
+
+func BenchmarkPostgresWorkflowConcurrentWorkers(b *testing.B) {
+	store := testPostgresStore(b)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const workers = 8
+	start := make(chan struct{})
+	var completed atomic.Uint64
+	var wg sync.WaitGroup
+	failures := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for ctx.Err() == nil {
+				run, err := store.ClaimNext(ctx, time.Minute)
+				if errors.Is(err, sql.ErrNoRows) {
+					time.Sleep(100 * time.Microsecond)
+					continue
+				}
+				if err != nil {
+					if ctx.Err() == nil {
+						failures <- err
+						cancel()
+					}
+					return
+				}
+				if err := store.CommitStep(ctx, run.ID, run.LeaseToken, json.RawMessage(`{"done":true}`), true, "", 0, false); err != nil {
+					if ctx.Err() == nil {
+						failures <- err
+						cancel()
+					}
+					return
+				}
+				completed.Add(1)
+			}
+		}()
+	}
+
+	b.StopTimer()
+	b.ResetTimer()
+	started := time.Now()
+	close(start)
+	for i := 0; i < b.N; i++ {
+		if _, err := store.Enqueue(ctx, "concurrent-benchmark", "v1", json.RawMessage(`{"benchmark":true}`)); err != nil {
+			cancel()
+			b.Fatal(err)
+		}
+	}
+	for completed.Load() < uint64(b.N) && ctx.Err() == nil {
+		time.Sleep(100 * time.Microsecond)
+	}
+	elapsed := time.Since(started).Seconds()
+	b.StopTimer()
+	cancel()
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		b.Fatal(err)
+	}
+	if got := completed.Load(); got != uint64(b.N) {
+		b.Fatalf("completed %d of %d queued workflows", got, b.N)
+	}
+	b.ReportMetric(float64(completed.Load())/elapsed, "workflows/s")
 }
 
 func TestPostgresWorkflowClaimIsExclusiveAndExpiredLeaseIsReclaimed(t *testing.T) {
