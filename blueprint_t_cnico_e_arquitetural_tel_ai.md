@@ -215,7 +215,7 @@ tel-ai/
 
 ### Requisitos obrigatórios para competir
 
-Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam estar utilizáveis em Python, TypeScript e Go antes de declarar paridade competitiva. A implementação local cobre as capacidades básicas; checkpoints retomáveis e publicação multiplataforma continuam como trabalho de estabilização. Os adapters MCP aceitam sessões criadas pelo app e foram validados com clientes oficiais em STDIO e Streamable HTTP; o tel-ai não gerencia conexões nem credenciais MCP.
+Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam estar utilizáveis em Python, TypeScript e Go antes de declarar paridade competitiva. A implementação local cobre as capacidades básicas; validação de providers hospedados e publicação em registries continuam como trabalho de estabilização. Os adapters MCP aceitam sessões criadas pelo app e foram validados com clientes oficiais em STDIO e Streamable HTTP; o tel-ai não gerencia conexões nem credenciais MCP.
 
 #### 3. Multiagentes e memória
 
@@ -255,7 +255,7 @@ Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam es
 ### Fase 4: Segundo SDK e Estabilização Open Source (Semanas 7–8)
 
 * Desenvolver o segundo SDK garantindo paridade funcional e ergonômica entre `tel` (Python) e `@tel-ai/sdk` (TypeScript).
-* Publicar benchmarks de latência e consumo de memória comparando o *overhead* do `tel-ai` frente a soluções puras em Python/JS.
+* Implementado: benchmarks locais do loop Go sem tools, com tools paralelas e do claim/commit PostgreSQL; CI executa medições curtas para detectar regressões grosseiras. Comparações completas com soluções puras em Python/JS ainda precisam ser coletadas e documentadas.
 * Preparar documentação, guias de início rápido e lançamento público do projeto sob Apache-2.0.
 
 ### Fase 4.1: Multiagentes, memória e distribuição open source
@@ -265,7 +265,7 @@ Os dois blocos abaixo fazem parte do escopo do projeto open source e precisam es
 * Implementado e validado localmente: adapters para descobrir/chamar tools e acessar resources/prompts de sessões criadas pela aplicação. SDKs oficiais Python, TypeScript e Go foram testados via STDIO e Streamable HTTP contra servidores locais; credenciais, autorização e ciclo de vida da conexão continuam sob controle da aplicação.
 * Implementado: descoberta e ativação progressiva de Agent Skills com campos opcionais, descrições YAML quoted/folded, proteção contra traversal e testes usando fixture conforme a especificação aberta `SKILL.md`.
 * Entregar interfaces RAG/vector store e hooks comuns como conectores opcionais, sem dependências obrigatórias no núcleo.
-* Implementado: GitHub Actions automatiza builds de Engine, wheels Python e pacote npm para Linux, macOS e Windows em amd64/arm64; tags `v*.*.*` anexam os artefatos a um GitHub Release. Artefatos das seis plataformas foram gerados e verificados localmente; checksums, wheel Linux e pacote npm foram instalados e executados contra provider simulado. CI validou runners limpos macOS/Windows. Próximos passos: testes de carga, validar providers e OTLP remoto com credenciais/serviços reais e configurar publicação em registries Python/npm, se desejada.
+* Implementado: GitHub Actions automatiza builds de Engine, wheels Python e pacote npm para Linux, macOS e Windows em amd64/arm64; tags `v*.*.*` anexam os artefatos a um GitHub Release. Smoke tests instalam as wheels e o tarball npm produzidos e executam o Engine empacotado contra provider simulado nos runners Linux/macOS/Windows. Um teste PostgreSQL drena 96 runs com oito workers e o benchmark mede claim/commit. Próximos passos: testes de carga prolongados, validar providers e OTLP remoto com credenciais/serviços reais e configurar publicação em registries Python/npm, se desejada.
 
 ### Fase 5: Expansão open source (Pós-MVP)
 

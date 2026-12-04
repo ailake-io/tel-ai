@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-func testPostgresStore(t *testing.T) *PostgresStore {
+func testPostgresStore(t testing.TB) *PostgresStore {
 	t.Helper()
 	dsn := os.Getenv("TEL_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -69,6 +69,90 @@ func testPostgresStore(t *testing.T) *PostgresStore {
 		_ = admin.Close()
 	})
 	return store
+}
+
+func TestPostgresWorkersDrainQueueConcurrently(t *testing.T) {
+	store := testPostgresStore(t)
+	ctx := context.Background()
+	const jobs = 96
+	const workers = 8
+	for i := 0; i < jobs; i++ {
+		if _, err := store.Enqueue(ctx, "load-test", "v1", json.RawMessage(fmt.Sprintf(`{"n":%d}`, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	var seenMu sync.Mutex
+	seen := make(map[string]struct{}, jobs)
+	failures := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				run, err := store.ClaimNext(ctx, 10*time.Second)
+				if errors.Is(err, sql.ErrNoRows) {
+					return
+				}
+				if err != nil {
+					failures <- err
+					return
+				}
+				seenMu.Lock()
+				if _, duplicate := seen[run.ID]; duplicate {
+					seenMu.Unlock()
+					failures <- fmt.Errorf("run %s was claimed more than once", run.ID)
+					return
+				}
+				seen[run.ID] = struct{}{}
+				seenMu.Unlock()
+				if err := store.CommitStep(ctx, run.ID, run.LeaseToken, json.RawMessage(`{"done":true}`), true, "", 0, false); err != nil {
+					failures <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatal(err)
+	}
+	if len(seen) != jobs {
+		t.Fatalf("workers claimed %d of %d queued runs", len(seen), jobs)
+	}
+	var succeeded int
+	if err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM tel_workflows WHERE name='load-test' AND status='succeeded'`).Scan(&succeeded); err != nil {
+		t.Fatal(err)
+	}
+	if succeeded != jobs {
+		t.Fatalf("succeeded runs=%d, want %d", succeeded, jobs)
+	}
+}
+
+func BenchmarkPostgresWorkflowClaimCommit(b *testing.B) {
+	store := testPostgresStore(b)
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		id, err := store.Enqueue(ctx, "benchmark", "v1", json.RawMessage(`{"benchmark":true}`))
+		if err != nil {
+			b.Fatal(err)
+		}
+		run, err := store.ClaimNext(ctx, time.Minute)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if run.ID != id {
+			b.Fatalf("claimed run %s, want %s", run.ID, id)
+		}
+		if err := store.CommitStep(ctx, id, run.LeaseToken, json.RawMessage(`{"done":true}`), true, "", 0, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(1, "completed-workflows/op")
 }
 
 func TestPostgresWorkflowClaimIsExclusiveAndExpiredLeaseIsReclaimed(t *testing.T) {

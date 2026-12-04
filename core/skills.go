@@ -142,6 +142,7 @@ func readSkillMetadata(path string) (name, description string, err error) {
 }
 
 func parseYAMLString(value string) string {
+	value = stripYAMLComment(value)
 	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
 		var decoded string
 		if json.Unmarshal([]byte(value), &decoded) == nil {
@@ -151,8 +152,43 @@ func parseYAMLString(value string) string {
 	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
 		return strings.ReplaceAll(value[1:len(value)-1], "''", "'")
 	}
-	if comment := strings.Index(value, " #"); comment >= 0 {
-		value = value[:comment]
+	return strings.TrimSpace(value)
+}
+
+func stripYAMLComment(value string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(value); i++ {
+		char := value[i]
+		if quote == '"' {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if char == '\\' {
+				escaped = true
+			} else if char == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '\'' {
+			if char == '\'' {
+				if i+1 < len(value) && value[i+1] == '\'' {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		if char == '"' || char == '\'' {
+			quote = char
+			continue
+		}
+		if char == '#' && i > 0 && (value[i-1] == ' ' || value[i-1] == '\t') {
+			return strings.TrimSpace(value[:i])
+		}
 	}
 	return strings.TrimSpace(value)
 }

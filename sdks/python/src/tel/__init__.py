@@ -521,6 +521,7 @@ def _parse_skill_metadata(content: str, directory_name: str) -> tuple[str, str]:
 
 
 def _parse_yaml_string(value: str) -> str:
+    value = _strip_yaml_comment(value)
     if len(value) >= 2 and value[0] == value[-1] == '"':
         try:
             decoded = json.loads(value)
@@ -530,8 +531,33 @@ def _parse_yaml_string(value: str) -> str:
             pass
     if len(value) >= 2 and value[0] == value[-1] == "'":
         return value[1:-1].replace("''", "'")
-    if " #" in value:
-        value = value.split(" #", 1)[0]
+    return value.strip()
+
+
+def _strip_yaml_comment(value: str) -> str:
+    quote = ""
+    escaped = False
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quote = ""
+        elif quote == "'":
+            if char == "'":
+                if index + 1 < len(value) and value[index + 1] == "'":
+                    index += 1
+                else:
+                    quote = ""
+        elif char in ('"', "'"):
+            quote = char
+        elif char == "#" and index > 0 and value[index - 1] in (" ", "\t"):
+            return value[:index].rstrip()
+        index += 1
     return value.strip()
 
 

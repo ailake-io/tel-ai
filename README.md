@@ -84,15 +84,15 @@ scripts/build-python-wheel.sh linux_x86_64
 
 GitHub Actions testa Go, Python e TypeScript em pushes e pull requests para `main`/`develop` e compila os pacotes para Linux, macOS e Windows em amd64/arm64. Uma tag `v*.*.*` gera wheels Python por plataforma e um pacote npm com os binários; os arquivos e checksums são anexados a um GitHub Release.
 
-Os builds de release usam Go com `CGO_ENABLED=0` para manter os Engines independentes de bibliotecas nativas do sistema. As wheels Linux usam a tag `manylinux_2_17`; a matriz automatizada valida a compilação antes de anexar os artefatos. A pasta `.tel/runs` contém os traces locais.
+Os builds de release usam Go com `CGO_ENABLED=0` para manter os Engines independentes de bibliotecas nativas do sistema. As wheels Linux usam a tag `manylinux_2_17`; CI instala os artefatos gerados e executa o Engine empacotado em Linux, macOS e Windows. A pasta `.tel/runs` contém os traces locais.
 
-O benchmark `BenchmarkAgentRunNoTools` mede o custo local do loop sem rede nem chamada de modelo:
+Os benchmarks medem o loop sem tools, uma execução com quatro tools paralelas e, com `TEL_TEST_DATABASE_URL`, o ciclo claim/commit de um workflow PostgreSQL. O CI roda dez iterações de cada para detectar regressões grosseiras; para medições locais mais estáveis:
 
 ```sh
-GOCACHE=/tmp/tel-ai-go-cache go test -run '^$' -bench '^BenchmarkAgentRunNoTools$' -benchmem ./core
+TEL_TEST_DATABASE_URL='postgres://tel:tel-test@localhost:5432/tel_test?sslmode=disable' go test -run '^$' -bench '^(BenchmarkAgentRun|BenchmarkPostgresWorkflow)' -benchtime=100x -benchmem ./core
 ```
 
-Na máquina de desenvolvimento usada para esta implementação, o resultado mais recente foi **3,34 µs/op, 1.864 B/op e 13 alocações**. É uma referência do Engine sem store de checkpoints configurado e com provider simulado; o tempo de rede e inferência não está incluído e o tempo pode variar conforme carga e execução.
+Uma amostra de 100 iterações nesta máquina produziu **6,08 µs/op** sem tools, **39,02 µs/op** com quatro tools paralelas e **4,89 ms/op** para claim/commit no PostgreSQL local. As duas medições do agente usam provider simulado; rede e inferência não estão incluídas. São referências de uma máquina, não comparação entre linguagens, e variam com o ambiente.
 
 ## Próximos passos
 

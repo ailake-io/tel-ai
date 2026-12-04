@@ -415,11 +415,32 @@ function parseSkillMetadata(content: string, directoryName: string): [string, st
 }
 
 function parseYAMLString(value: string): string {
+  value = stripYAMLComment(value);
   if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
     try { const decoded: unknown = JSON.parse(value); if (typeof decoded === 'string') return decoded; } catch { /* keep scalar text */ }
   }
   if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
-  return (value.includes(' #') ? value.slice(0, value.indexOf(' #')) : value).trim();
+  return value.trim();
+}
+
+function stripYAMLComment(value: string): string {
+  let quote = '';
+  let escaped = false;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quote = '';
+    } else if (quote === "'") {
+      if (char === "'") {
+        if (value[index + 1] === "'") index++;
+        else quote = '';
+      }
+    } else if (char === '"' || char === "'") quote = char;
+    else if (char === '#' && index > 0 && /[ \t]/.test(value[index - 1])) return value.slice(0, index).trim();
+  }
+  return value.trim();
 }
 
 function finishYAMLBlock(lines: string[], style: string): string {

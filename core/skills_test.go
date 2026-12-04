@@ -54,14 +54,42 @@ func TestLoadSkillsAcceptsAgentSkillsSpecificationFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(skills) != 1 || skills[0].Name != "pdf-processing" {
+	if len(skills) != 2 {
 		t.Fatalf("loaded skills = %#v", skills)
 	}
-	if !strings.Contains(skills[0].Description, "Use when working with PDF documents") {
-		t.Fatalf("folded description not parsed: %q", skills[0].Description)
+	byName := make(map[string]Skill, len(skills))
+	for _, skill := range skills {
+		byName[skill.Name] = skill
 	}
-	resource, err := skills[0].ReadResource("references/REFERENCE.md")
+	pdfSkill := byName["pdf-processing"]
+	if !strings.Contains(pdfSkill.Description, "Use when working with PDF documents") {
+		t.Fatalf("folded description not parsed: %q", pdfSkill.Description)
+	}
+	literalSkill := byName["literal-description"]
+	if literalSkill.Description != "Preserve the first instruction sentence.\nKeep the second sentence on its own line." {
+		t.Fatalf("literal description not parsed: %q", literalSkill.Description)
+	}
+	resource, err := pdfSkill.ReadResource("references/REFERENCE.md")
 	if err != nil || !strings.Contains(resource, "searchable") {
 		t.Fatalf("read official-layout reference: %q, %v", resource, err)
+	}
+}
+
+func TestLoadSkillsAcceptsQuotedDescriptionAndCRLFFrontmatter(t *testing.T) {
+	root := t.TempDir()
+	skillDir := filepath.Join(root, "quoted-description")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\r\nname: quoted-description\r\ndescription: \"Keep # inside the quoted value\" # trailing comment\r\nmetadata:\r\n  author: fixture\r\n---\r\nInstructions.\r\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skills, err := LoadSkills(root)
+	if err != nil || len(skills) != 1 {
+		t.Fatalf("load CRLF skill: skills=%+v err=%v", skills, err)
+	}
+	if skills[0].Description != "Keep # inside the quoted value" {
+		t.Fatalf("quoted description=%q", skills[0].Description)
 	}
 }

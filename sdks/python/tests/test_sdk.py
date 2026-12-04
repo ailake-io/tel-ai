@@ -368,10 +368,25 @@ class SDKTests(unittest.TestCase):
     def test_skills_accept_spec_fixture_with_optional_yaml_metadata(self):
         root = Path(__file__).resolve().parents[3] / "testdata" / "agent-skills"
         skills = load_skills(root)
-        self.assertEqual(len(skills), 1)
-        self.assertEqual(skills[0].name, "pdf-processing")
-        self.assertIn("Use when working with PDF documents", skills[0].description)
-        self.assertIn("searchable", skills[0].read_resource("references/REFERENCE.md"))
+        self.assertEqual(len(skills), 2)
+        by_name = {skill.name: skill for skill in skills}
+        self.assertIn("Use when working with PDF documents", by_name["pdf-processing"].description)
+        self.assertEqual(
+            by_name["literal-description"].description,
+            "Preserve the first instruction sentence.\nKeep the second sentence on its own line.",
+        )
+        self.assertIn("searchable", by_name["pdf-processing"].read_resource("references/REFERENCE.md"))
+
+    def test_skills_accept_quoted_description_and_crlf_frontmatter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            skill_dir = Path(directory) / "quoted-description"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_bytes(
+                b'---\r\nname: quoted-description\r\ndescription: "Keep # inside the quoted value" # trailing comment\r\nmetadata:\r\n  author: fixture\r\n---\r\nInstructions.\r\n'
+            )
+            skills = load_skills(directory)
+            self.assertEqual(len(skills), 1)
+            self.assertEqual(skills[0].description, "Keep # inside the quoted value")
 
     def test_retriever_tool_bounds_search_results(self):
         calls = []

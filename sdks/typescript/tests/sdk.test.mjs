@@ -212,10 +212,25 @@ test('Agent Skills load metadata progressively and confine references', () => {
 test('Agent Skills accept spec fixture with optional YAML metadata', () => {
   const directory = join(dirname(fileURLToPath(import.meta.url)), '../../../testdata/agent-skills');
   const skills = loadSkills(directory);
-  assert.equal(skills.length, 1);
-  assert.equal(skills[0].name, 'pdf-processing');
-  assert.match(skills[0].description, /Use when working with PDF documents/);
-  assert.match(skills[0].readResource('references/REFERENCE.md'), /searchable/);
+  assert.equal(skills.length, 2);
+  const byName = new Map(skills.map((skill) => [skill.name, skill]));
+  assert.match(byName.get('pdf-processing').description, /Use when working with PDF documents/);
+  assert.equal(byName.get('literal-description').description, 'Preserve the first instruction sentence.\nKeep the second sentence on its own line.');
+  assert.match(byName.get('pdf-processing').readResource('references/REFERENCE.md'), /searchable/);
+});
+
+test('Agent Skills accept quoted descriptions and CRLF frontmatter', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-skill-crlf-'));
+  try {
+    const skillDirectory = join(directory, 'quoted-description');
+    mkdirSync(skillDirectory);
+    writeFileSync(join(skillDirectory, 'SKILL.md'), Buffer.from('---\r\nname: quoted-description\r\ndescription: "Keep # inside the quoted value" # trailing comment\r\nmetadata:\r\n  author: fixture\r\n---\r\nInstructions.\r\n'));
+    const skills = loadSkills(directory);
+    assert.equal(skills.length, 1);
+    assert.equal(skills[0].description, 'Keep # inside the quoted value');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('retriever helper bounds result count', async () => {
