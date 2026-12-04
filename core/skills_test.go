@@ -47,3 +47,21 @@ func TestAgentLoadsSkillOnDemandAndRestrictsReferences(t *testing.T) {
 		t.Fatal("expected traversal outside skill directory to fail")
 	}
 }
+
+func TestLoadSkillsAcceptsAgentSkillsSpecificationFixture(t *testing.T) {
+	root := filepath.Join("..", "testdata", "agent-skills")
+	skills, err := LoadSkills(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skills) != 1 || skills[0].Name != "pdf-processing" {
+		t.Fatalf("loaded skills = %#v", skills)
+	}
+	if !strings.Contains(skills[0].Description, "Use when working with PDF documents") {
+		t.Fatalf("folded description not parsed: %q", skills[0].Description)
+	}
+	resource, err := skills[0].ReadResource("references/REFERENCE.md")
+	if err != nil || !strings.Contains(resource, "searchable") {
+		t.Fatalf("read official-layout reference: %q, %v", resource, err)
+	}
+}

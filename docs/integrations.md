@@ -30,6 +30,8 @@ Go usa `tel.ToolsFromMCP(ctx, client)`. O adaptador de Go depende da interface `
 
 ## Agent Skills
 
+O parser aceita campos opcionais do formato e descrições YAML quoted e block scalars; valida nome/diretório e o limite de 1024 caracteres da descrição. A fixture `testdata/agent-skills/pdf-processing` cobre o layout e campos opcionais da [especificação Agent Skills](https://agentskills.io/specification).
+
 Os SDKs descobrem subpastas com `SKILL.md`, leem apenas `name` e `description` no frontmatter para montar um catálogo pequeno e injetam a tool `activate_skill`. O agente carrega o arquivo completo somente quando ativa uma skill; o argumento opcional `resource` lê um arquivo de texto relativo e confinado à própria pasta. Scripts nunca são executados automaticamente.
 
 Python:
@@ -82,11 +84,83 @@ try {
 }
 ```
 
-Em Go, configure `AgentConfig.CheckpointStore` (por exemplo, `NewFileCheckpointStore(".tel/runs/checkpoints")`) e chame `agent.Resume(ctx, runID, onEvent)`. O Engine SDK configura checkpoints locais automaticamente para os SDKs Python/TypeScript. Stores que implementam `CheckpointClaimer` excluem retomadas simultâneas para o mesmo ID; o store em arquivo libera a claim ao terminar e recupera claims abandonadas após 24 horas. A configuração do agente deve manter provider, modelo, instruções e tools compatíveis; limites de passos/tokens podem ser aumentados para continuar um fluxo que atingiu seu orçamento. Resultados persistidos não são repetidos. Uma tool que ainda estava executando no instante da interrupção pode ser chamada novamente; proteja efeitos externos com operações idempotentes.
+Em Go, configure `AgentConfig.CheckpointStore` (por exemplo, `NewFileCheckpointStore(".tel/runs/checkpoints")`) e chame `agent.Resume(ctx, runID, onEvent)`. `NewPostgresStore(db)` implementa checkpoints compartilhados e claims distribuídas. Chame `EnsureSchema(ctx)` uma vez em cada implantação; no CLI JSON-lines, `TEL_DATABASE_URL` ativa esse backend. O runtime mantém provider, modelo, instruções e tools compatíveis; limites de passos/tokens podem ser aumentados ao retomar. Uma tool que ainda estava executando quando o processo caiu pode ser chamada novamente; proteja efeitos externos com operações idempotentes.
+
+## Workflows duráveis
+
+`PostgresStore` também implementa `WorkflowStore`. Registre uma definição versionada com uma sequência de funções e execute workers em quantos processos precisarem compartilhar a fila:
+
+```go
+store, _ := tel.NewPostgresStore(db)
+_ = store.EnsureSchema(ctx)
+id, _ := store.Enqueue(ctx, "invoice", "v1", json.RawMessage(`{"invoice_id":"123"}`))
+worker := tel.WorkflowWorker{
+    Store: store,
+    Lease: 30 * time.Second,
+    Definitions: map[string]tel.WorkflowDefinition{
+        "invoice": {Name: "invoice", Version: "v1", Steps: []tel.WorkflowStep{validateInvoice, chargeInvoice}},
+    },
+}
+_, _ = worker.RunOne(ctx)
+```
+
+A fila usa `FOR UPDATE SKIP LOCKED`, leases renovados durante cada etapa e grava o resultado de cada etapa antes de avançar. A semântica é at-least-once: falhas podem repetir a etapa ativa. `WorkflowWorker.MaxAttempts` limita as tentativas por etapa (padrão: 5); ao esgotar o limite, o run fica `failed`. Use handlers idempotentes para efeitos externos. Todas as instâncias precisam publicar a mesma definição e versão.
+
+Python e TypeScript têm `WorkflowWorker` com o mesmo modelo. Configure `TEL_DATABASE_URL` e use o mesmo nome/versão em todas as réplicas:
+
+```python
+from tel import WorkflowDefinition, WorkflowWorker
+
+worker = WorkflowWorker([WorkflowDefinition("invoice", "v1", [validate_invoice, charge_invoice])])
+workflow_id = await worker.enqueue("invoice", "v1", {"invoice_id": "123"})
+await worker.run_forever()
+```
+
+```typescript
+import { WorkflowWorker } from '@tel-ai/sdk';
+
+const worker = new WorkflowWorker([{
+  name: 'invoice', version: 'v1', steps: [validateInvoice, chargeInvoice],
+}]);
+const workflowId = await worker.enqueue('invoice', 'v1', { invoice_id: '123' });
+await worker.runForever({ signal: abortController.signal });
+```
+
+Cada etapa recebe o input original e a saída da etapa anterior. `worker.get(id)` consulta o estado. SDKs usam o comando `tel workflow` em cada operação; `TEL_BIN` pode apontar para um Engine específico. O polling para quando o sinal passado a `run_forever`/`runForever` é cancelado.
+
+`worker.cancel(id, reason)` invalida a lease em execução e marca o run como `cancelled`; uma etapa que ignore o cancelamento não poderá gravar sua saída. `worker.retry(id)` reabre somente runs `failed`, preservando as etapas concluídas e repondo a etapa que falhou. A retomada de processo após crash ocorre quando a lease expira e outro worker a reivindica.
+
+Go steps recebem `context.Context`; steps TypeScript recebem um `AbortSignal` opcional como terceiro argumento; steps Python recebem um `WorkflowCancellation` opcional como terceiro argumento, com `cancelled`, `cancel()` e `await wait()`. O worker sinaliza esses tokens quando perde a lease. Handlers de dois argumentos continuam válidos. Uma função que não coopera com o token pode continuar executando efeitos, mas não consegue concluir o commit depois da perda da lease.
+
+## OpenTelemetry
+
+O CLI sempre grava traces locais. Defina `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` para ativar também OTLP/HTTP; alternativamente, defina `OTEL_EXPORTER_OTLP_ENDPOINT` (o CLI acrescenta `/v1/traces`) e `OTEL_EXPORTER_OTLP_HEADERS` (`chave=valor,...`). O exportador cria spans de run, etapa, requisição ao modelo e tool, com timestamps e contagens de tokens. Inputs, prompts, outputs, argumentos de tools e resultados não são exportados.
+
+Na API Go, use `NewOTLPTraceStore(ctx, endpoint, headers)` como `TraceStore`; chame `Shutdown` para descarregar os spans pendentes. `MultiTraceStore` permite gravar localmente e exportar ao mesmo tempo.
+
+## Adapters Bedrock e Vertex AI
+
+O CLI e os SDKs Python/TypeScript expõem `Provider.bedrock(region=...)` e `Provider.vertex(project=..., location=...)`. Bedrock usa AWS SDK e a cadeia padrão de credenciais; Vertex usa Google Application Default Credentials. Ambos suportam geração, tool calling e streaming, sujeito ao modelo/região. No CLI, configure `type: "bedrock"` com `region`, ou `type: "vertex"` com `project` e `location`.
+
+Azure OpenAI usa o adapter nativo para Azure OpenAI v1 Chat Completions: `Provider.azure_openai(base_url="https://<recurso>.openai.azure.com/openai/v1")` em Python ou `Provider.azureOpenAI({ baseURL })` em TypeScript. A variável padrão é `AZURE_OPENAI_API_KEY`; passe o nome do deployment como `model`. O parâmetro opcional `api_version`/`apiVersion` acrescenta `api-version` à URL. No CLI, use `type: "azure-openai"`, `base_url`, `api_key_env` e opcionalmente `api_version`. O adapter envia a credencial no header `api-key`.
+
+Cohere Chat v2 usa o adapter `Provider.cohere()` (Python/TypeScript) ou `providers.NewCohere` (Go), autentica com `COHERE_API_KEY` e dá suporte a geração, tool calling, JSON estruturado e SSE com deltas de texto e argumentos de tool. No CLI, use `type: "cohere"`; o endpoint padrão é `https://api.cohere.com/v2/chat` e `base_url` pode substituir a origem.
+
+Mistral, xAI e DeepSeek usam adapters nomeados sobre Chat Completions: `Provider.mistral()`, `Provider.xai()` e `Provider.deepseek()` (Python/TypeScript), ou `providers.NewMistral`, `providers.NewXAI` e `providers.NewDeepSeek` (Go). O CLI aceita `type: "mistral"`, `"xai"` e `"deepseek"`. As credenciais padrão são `MISTRAL_API_KEY`, `XAI_API_KEY` e `DEEPSEEK_API_KEY`; `base_url` pode apontar para endpoints compatíveis. O adapter DeepSeek não anuncia saída estruturada por JSON Schema, pois a API documenta apenas modo JSON objeto. Os endpoints padrão seguem as referências [Mistral](https://docs.mistral.ai/api/endpoint/chat), [xAI](https://api.x.ai/docs/) e [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/).
 
 ## OpenRouter
 
 OpenRouter implementa a API OpenAI-compatible. O helper usa `https://openrouter.ai/api/v1` e lê `OPENROUTER_API_KEY` do ambiente; informe como `model` o identificador disponibilizado pelo catálogo do OpenRouter. A integração cobre Chat Completions; capacidades podem variar entre modelos.
+
+Para usar o arquivo `.env` local criado no repositório, preencha `OPENROUTER_API_KEY` e exporte a variável no shell antes de iniciar o app. Bash:
+
+```sh
+set -a
+. ./.env
+set +a
+```
+
+O Engine não carrega arquivos `.env` automaticamente; a credencial é herdada do ambiente do processo.
 
 ```python
 from tel import Agent, Provider
@@ -109,7 +183,7 @@ Os SDKs oferecem `retriever_tool`/`retrieverTool`, e Go expõe `tel.RetrieverToo
 
 ## Outras integrações e distribuição
 
-Tools comuns continuam sendo funções tipadas do processo da aplicação, então clientes de banco, busca web, arquivos, filas e APIs podem ser usados sem dependência no Engine. Retry de provider é opcional, limitado e focado em falhas transitórias. Há eventos e traces locais para observabilidade; exporters dedicados para OpenTelemetry e integrações prontas de tracing ainda não fazem parte desta versão.
+Tools comuns continuam sendo funções tipadas do processo da aplicação, então clientes de banco, busca web, arquivos, filas e APIs podem ser usados sem dependência no Engine. Retry de provider é opcional, limitado e focado em falhas transitórias.
 
 Python e TypeScript usam o mesmo binário Go local via JSON-lines. Para publicar o pacote Python com o Engine incluído, gere o binário daquela plataforma e um wheel com tag de plataforma correspondente:
 

@@ -6,6 +6,8 @@ build-backend = "hatchling.build"
 name = "tel-ai"
 version = "0.1.0.dev0"
 description = "Typed agent SDK powered by the tel Go engine"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.0"]
 

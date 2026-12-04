@@ -12,7 +12,7 @@ Framework de agentes com Engine em Go e SDKs idiomáticos para Python e TypeScri
 
 ## Estado atual
 
-O runtime Go já executa loops com ferramentas locais concorrentes, limites de passos/tokens/tempo, eventos e streaming. Falhas após o início de uma execução preservam um resultado parcial e um trace auditável. Há adaptadores diretos para OpenAI Chat Completions, Anthropic Messages e Google Gemini Interactions, além de helpers OpenRouter e OpenAI-compatible para gateways e servidores locais. Credenciais são lidas de variáveis de ambiente. Os SDKs Python (Pydantic) e TypeScript (Zod) oferecem a mesma interface e invocam o Engine pelo protocolo local JSON-lines. O CLI inclui `run`, `trace`, `replay` e avaliações locais básicas (`eval`).
+O runtime Go já executa loops com ferramentas locais concorrentes, limites de passos/tokens/tempo, eventos e streaming. Falhas após o início de uma execução preservam um resultado parcial e um trace auditável. Há adaptadores para OpenAI Chat Completions, Anthropic Messages, Cohere Chat v2, Google Gemini Interactions, AWS Bedrock, Vertex AI e Azure OpenAI, além de OpenRouter e endpoints OpenAI-compatible. Credenciais são lidas de variáveis de ambiente. Os SDKs Python (Pydantic) e TypeScript (Zod) oferecem a mesma interface e invocam o Engine pelo protocolo local JSON-lines. O CLI inclui `run`, `trace`, `replay` e avaliações locais (`eval`) com judge opcional.
 
 Os traces são gravados por padrão em `.tel/runs` (ou no diretório definido por `TEL_TRACE_DIR`) com permissão de arquivo `0600`. Eles guardam prompts, argumentos e resultados das ferramentas para depuração; não guardam credenciais. Não grave dados sensíveis sem considerar essa retenção local.
 
@@ -96,11 +96,11 @@ Na máquina de desenvolvimento usada para esta implementação, o resultado mais
 
 ## Próximos passos
 
-O núcleo do escopo Community está implementado: SDKs Python/TypeScript e API Go, memória de conversa em arquivo, delegação de subagentes com limites, checkpoints locais retomáveis, adapters MCP, carregamento progressivo de Agent Skills, helper de retriever, traces e retry de provider opcional. Ainda faltam workflows duráveis distribuídos, automação de releases, testes contra endpoints reais, suporte nativo a todos os transportes MCP e adaptadores para APIs que não ofereçam uma interface OpenAI-compatible. A lista de provedores abaixo é o alvo de compatibilidade, não uma alegação de suporte já validado a cada API.
+O projeto open source inclui SDKs Python/TypeScript e API Go, workflows PostgreSQL compartilhados entre os SDKs, checkpoints, spans locais/OTLP por etapa/modelo/tool e evals com judge e tools fixture. Ollama foi validado localmente; providers hospedados têm testes de protocolo, mas contas reais ainda precisam de validação. Consulte [integrações](docs/integrations.md) e [evals](docs/evals.md). O CI testa builds limpos em Linux, macOS e Windows e publica artefatos de release por tag.
 
 ## Compatibilidade de modelos
 
-O desenho contempla providers hospedados, gateways agregadores e runtimes locais. O modo OpenAI-compatible aceitará `base_url`, credencial opcional e identificador do modelo, cobrindo endpoints compatíveis sem exigir um pacote por marca. APIs com protocolo ou autenticação próprios terão adaptadores nativos. Recursos variam por modelo e endpoint; o Engine anuncia capacidades e retorna erro claro quando uma opção pedida não está disponível.
+O desenho contempla providers hospedados, gateways agregadores e runtimes locais. O modo OpenAI-compatible aceita `base_url`, credencial opcional e identificador do modelo, cobrindo endpoints compatíveis sem exigir um pacote por marca. APIs com protocolo ou autenticação próprios têm adaptadores dedicados. Recursos variam por modelo e endpoint; o Engine anuncia capacidades e retorna erro claro quando uma opção pedida não está disponível.
 
 | Categoria | Alvos de compatibilidade |
 |---|---|
@@ -108,8 +108,12 @@ O desenho contempla providers hospedados, gateways agregadores e runtimes locais
 | Gateways e inference clouds | OpenRouter, Groq, Together AI, Fireworks AI, Cerebras e endpoints OpenAI-compatible |
 | Runtimes locais | Ollama, vLLM, llama.cpp e SGLang; além de servidores locais que implementem APIs compatíveis |
 
-Alvos implementados: OpenAI Chat Completions, OpenRouter, Anthropic Messages, Google Gemini Interactions e qualquer endpoint que implemente OpenAI Chat Completions (incluindo gateways e servidores locais compatíveis). AWS Bedrock, Vertex AI e APIs próprias dos outros provedores ainda precisam de configuração compatível ou de adaptadores nativos. A cobertura varia por recurso; visão e outros formatos multimodais ainda não fazem parte do contrato comum.
+Alvos implementados: OpenAI Chat Completions, OpenRouter, Anthropic Messages, Cohere Chat v2, Mistral, xAI, DeepSeek, Google Gemini Interactions, AWS Bedrock Converse/ConverseStream, Vertex AI `generateContent`/`streamGenerateContent`, Azure OpenAI v1 Chat Completions e endpoints OpenAI-compatible. Bedrock usa a cadeia padrão AWS; Vertex usa Application Default Credentials; Azure usa `api-key`. Ainda faltam validação com credenciais hospedadas e suporte a recursos multimodais fora do contrato comum.
 
 Consulte [o blueprint](blueprint_t_cnico_e_arquitetural_tel_ai.md) para a arquitetura e os critérios completos do MVP.
 
 O MVP terá SDKs para [Python, TypeScript/JavaScript e Go](docs/sdk-language-strategy.md). Outras linguagens ficam para depois da estabilização dessas três.
+
+## Licença
+
+O Engine, os SDKs, o CLI, os exemplos e os módulos futuros do projeto pertencem ao mesmo repositório e são distribuídos sob a [Apache License 2.0](LICENSE). Não há edição proprietária nem repositório separado.

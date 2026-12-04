@@ -10,7 +10,7 @@ O `tel-ai` precisa permitir que o mesmo agente use APIs hospedadas ou modelos se
 ## Decisão
 
 1. O Engine terá um contrato pequeno e independente de provider para geração, eventos de streaming, ferramentas, uso e erros.
-2. Haverá adaptadores nativos para provedores com API própria. Anthropic Messages e Google Gemini Interactions já têm adaptadores iniciais no Engine.
+2. Haverá adaptadores nativos para provedores com API própria. Anthropic Messages, Google Gemini Interactions, AWS Bedrock Converse e Vertex AI GenerateContent têm adaptadores iniciais no Engine. Azure OpenAI v1 também recebe adapter para autenticação `api-key`.
 3. Haverá um adaptador OpenAI-compatible configurável por endereço base e credenciais. Isso cobre gateways e servidores locais que implementem esse protocolo.
 4. Cada provider declarará capacidades. O Engine validará a solicitação antes da rede e produzirá erro explícito quando o endpoint não suportar uma capacidade pedida.
 5. Campos específicos podem passar por opções tipadas/extensões do adaptador, sem contaminar a API comum do SDK.
@@ -31,9 +31,9 @@ Compatibilidade OpenAI não significa paridade total: tool calling, streaming, J
 
 ## Estado e próximos adaptadores
 
-1. Implementados: contrato público, adaptador OpenAI-compatible (streaming), Anthropic Messages (streaming) e Gemini Interactions (streaming).
-2. Validar endpoints reais e documentar compatibilidade por modelo/recurso.
-3. Implementar AWS Bedrock, Vertex AI, Azure e outros protocolos nativos conforme prioridade e cobertura.
+1. Implementados: contrato público, OpenAI-compatible (streaming), Anthropic Messages (streaming), Gemini Interactions (streaming), Bedrock Converse/ConverseStream, Vertex GenerateContent/streamGenerateContent e Azure OpenAI v1 Chat Completions.
+2. Validar endpoints reais e documentar compatibilidade por modelo/recurso; Azure, Bedrock e Vertex ainda não foram exercitados com contas hospedadas nesta etapa.
+3. Implementar Cohere, Mistral, xAI, DeepSeek e outros protocolos nativos conforme prioridade e cobertura.
 
 ## Referências de protocolo local
 

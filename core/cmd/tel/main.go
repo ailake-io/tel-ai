@@ -34,6 +34,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "tel:", err)
 			os.Exit(1)
 		}
+	case "workflow":
+		if err := runWorkflowCommand(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "tel:", err)
+			os.Exit(1)
+		}
 	case "version", "--version", "-v":
 		fmt.Printf("tel %s\n", version)
 	case "help", "--help", "-h":
@@ -54,5 +59,6 @@ func usage() {
 	fmt.Println("  trace     Exibe um snapshot de execução: tel trace <run_id>")
 	fmt.Println("  replay    Reproduz eventos gravados sem chamar o provider: tel replay <run_id>")
 	fmt.Println("  eval      Executa casos locais e compara saídas: tel eval <dataset.json>")
+	fmt.Println("  workflow  Opera a fila PostgreSQL via JSON stdin: tel workflow")
 	fmt.Println("  help      Exibe esta ajuda")
 }

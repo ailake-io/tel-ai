@@ -15,6 +15,10 @@ func TestProviderFactorySelectsNativeProviders(t *testing.T) {
 		{protocol: "openai-compatible", baseURL: "http://local/v1", wantName: "openai-compatible"},
 		{protocol: "openrouter", wantName: "openrouter"},
 		{protocol: "anthropic", wantName: "anthropic"},
+		{protocol: "cohere", wantName: "cohere"},
+		{protocol: "mistral", wantName: "mistral"},
+		{protocol: "xai", wantName: "xai"},
+		{protocol: "deepseek", wantName: "deepseek"},
 		{protocol: "gemini", wantName: "gemini"},
 	}
 	for _, test := range tests {

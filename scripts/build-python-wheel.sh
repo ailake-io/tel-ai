@@ -57,6 +57,9 @@ sdk_root = Path(sys.argv[1])
 engine_name, platform, output_dir = sys.argv[2:]
 metadata = tomllib.loads((sdk_root / "pyproject.toml").read_text())
 project = metadata["project"]
+license_path = sdk_root / "LICENSE"
+if not license_path.is_file():
+    raise SystemExit(f"license file not found: {license_path}")
 name = re.sub(r"[-_.]+", "_", project["name"])
 version = project["version"]
 filename = f"{name}-{version}-py3-none-{platform}.whl"
@@ -81,9 +84,10 @@ if f"tel/bin/{engine_name}" not in files:
 
 requires = project.get("dependencies", [])
 metadata_lines = [
-    "Metadata-Version: 2.1",
+    "Metadata-Version: 2.4",
     f"Name: {project['name']}",
     f"Version: {version}",
+    f"License-Expression: {project['license']}",
     f"Requires-Python: {project['requires-python']}",
     *[f"Requires-Dist: {dependency}" for dependency in requires],
     "",
@@ -91,6 +95,7 @@ metadata_lines = [
     "",
 ]
 files[f"{dist_info}/METADATA"] = "\n".join(metadata_lines).encode()
+files[f"{dist_info}/licenses/LICENSE"] = license_path.read_bytes()
 files[f"{dist_info}/WHEEL"] = (
     "Wheel-Version: 1.0\n"
     "Generator: tel-ai build-python-wheel.sh\n"

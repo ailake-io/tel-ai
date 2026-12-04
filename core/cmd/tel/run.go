@@ -3,15 +3,18 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	tel "github.com/tel-ai/tel/core"
 	"github.com/tel-ai/tel/core/providers"
 )
@@ -45,6 +48,10 @@ type stdioProviderConfig struct {
 	BaseURL      string                 `json:"base_url"`
 	APIKeyEnv    string                 `json:"api_key_env,omitempty"`
 	Capabilities providers.Capabilities `json:"capabilities"`
+	Region       string                 `json:"region,omitempty"`
+	Project      string                 `json:"project,omitempty"`
+	Location     string                 `json:"location,omitempty"`
+	APIVersion   string                 `json:"api_version,omitempty"`
 }
 
 type stdioTool struct {
@@ -109,13 +116,17 @@ func runStdio() error {
 	if err != nil {
 		return err
 	}
-	traceStore, err := tel.NewFileTraceStore(traceDirectory())
+	traceStore, shutdownTrace, err := configuredTraceStore()
 	if err != nil {
 		return err
 	}
-	checkpointStore, err := tel.NewFileCheckpointStore(filepath.Join(traceDirectory(), "checkpoints"))
+	defer shutdownTrace()
+	checkpointStore, checkpointDB, err := configuredCheckpointStore()
 	if err != nil {
 		return err
+	}
+	if checkpointDB != nil {
+		defer checkpointDB.Close()
 	}
 	tools := make([]tel.Tool, len(request.Tools))
 	for index, spec := range request.Tools {
@@ -174,6 +185,66 @@ func runStdio() error {
 		"type": "result", "run_id": result.RunID, "output": result.Output, "steps": result.Steps,
 		"usage": result.Usage, "stop_reason": result.StopReason,
 	})
+}
+
+func configuredTraceStore() (tel.TraceStore, func(), error) {
+	local, err := tel.NewFileTraceStore(traceDirectory())
+	if err != nil {
+		return nil, func() {}, err
+	}
+	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+	if endpoint == "" {
+		endpoint = os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+		if endpoint != "" {
+			endpoint = strings.TrimRight(endpoint, "/") + "/v1/traces"
+		}
+	}
+	if endpoint == "" {
+		return local, func() {}, nil
+	}
+	headers := map[string]string{}
+	for _, pair := range strings.Split(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"), ",") {
+		parts := strings.SplitN(strings.TrimSpace(pair), "=", 2)
+		if len(parts) == 2 {
+			headers[parts[0]] = parts[1]
+		}
+	}
+	remote, err := tel.NewOTLPTraceStore(context.Background(), endpoint, headers)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return tel.MultiTraceStore{local, remote}, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = remote.Shutdown(ctx)
+	}, nil
+}
+
+func configuredCheckpointStore() (tel.CheckpointStore, *sql.DB, error) {
+	dsn := os.Getenv("TEL_DATABASE_URL")
+	if dsn == "" {
+		store, err := tel.NewFileCheckpointStore(filepath.Join(traceDirectory(), "checkpoints"))
+		return store, nil, err
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err = db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, nil, fmt.Errorf("connect checkpoint database: %w", err)
+	}
+	store, err := tel.NewPostgresStore(db)
+	if err == nil {
+		err = store.EnsureSchema(ctx)
+	}
+	if err != nil {
+		db.Close()
+		return nil, nil, err
+	}
+	return store, db, nil
 }
 
 func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments json.RawMessage) (json.RawMessage, error) {

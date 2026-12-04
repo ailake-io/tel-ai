@@ -2,6 +2,7 @@
   "name": "@tel-ai/sdk",
   "version": "0.1.0-dev",
   "description": "Typed TypeScript SDK powered by the tel Go engine",
+  "license": "Apache-2.0",
   "type": "module",
   "files": ["dist", "bin"],
   "main": "./dist/index.js",

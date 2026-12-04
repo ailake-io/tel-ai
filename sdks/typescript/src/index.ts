@@ -9,10 +9,14 @@ import { fromJSONSchema, z } from 'zod';
 type InferSchema<T extends z.ZodType> = z.infer<T>;
 
 export interface ProviderConfig {
-  protocol: 'openai-compatible' | 'anthropic' | 'gemini';
+  protocol: 'openai-compatible' | 'anthropic' | 'cohere' | 'mistral' | 'xai' | 'deepseek' | 'gemini' | 'bedrock' | 'vertex' | 'azure-openai';
   name: string;
   baseURL: string;
   apiKeyEnv?: string;
+  region?: string;
+  project?: string;
+  location?: string;
+  apiVersion?: string;
   capabilities: {
     streaming: boolean;
     tool_calling: boolean;
@@ -60,6 +64,23 @@ export const Provider = {
       capabilities: { streaming: true, tool_calling: true, structured_output: true },
     };
   },
+  cohere(config: { baseURL?: string; apiKeyEnv?: string } = {}): ProviderConfig {
+    return { protocol: 'cohere', name: 'cohere', baseURL: config.baseURL ?? 'https://api.cohere.com',
+      apiKeyEnv: config.apiKeyEnv ?? 'COHERE_API_KEY',
+      capabilities: { streaming: true, tool_calling: true, structured_output: true } };
+  },
+  mistral(config: { baseURL?: string; apiKeyEnv?: string } = {}): ProviderConfig {
+    return { protocol: 'mistral', name: 'mistral', baseURL: config.baseURL ?? 'https://api.mistral.ai/v1',
+      apiKeyEnv: config.apiKeyEnv ?? 'MISTRAL_API_KEY', capabilities: { streaming: true, tool_calling: true, structured_output: true } };
+  },
+  xai(config: { baseURL?: string; apiKeyEnv?: string } = {}): ProviderConfig {
+    return { protocol: 'xai', name: 'xai', baseURL: config.baseURL ?? 'https://api.x.ai/v1',
+      apiKeyEnv: config.apiKeyEnv ?? 'XAI_API_KEY', capabilities: { streaming: true, tool_calling: true, structured_output: true } };
+  },
+  deepseek(config: { baseURL?: string; apiKeyEnv?: string } = {}): ProviderConfig {
+    return { protocol: 'deepseek', name: 'deepseek', baseURL: config.baseURL ?? 'https://api.deepseek.com',
+      apiKeyEnv: config.apiKeyEnv ?? 'DEEPSEEK_API_KEY', capabilities: { streaming: true, tool_calling: true, structured_output: false } };
+  },
   gemini(config: { baseURL?: string; apiKeyEnv?: string } = {}): ProviderConfig {
     return {
       protocol: 'gemini',
@@ -69,7 +90,169 @@ export const Provider = {
       capabilities: { streaming: true, tool_calling: true, structured_output: true },
     };
   },
+  bedrock(config: { region?: string } = {}): ProviderConfig {
+    return {
+      protocol: 'bedrock', name: 'bedrock', baseURL: '',
+      region: config.region,
+      capabilities: { streaming: true, tool_calling: true, structured_output: true },
+    };
+  },
+  vertex(config: { project: string; location?: string; baseURL?: string }): ProviderConfig {
+    if (!config.project.trim()) throw new Error('Vertex project is required');
+    return {
+      protocol: 'vertex', name: 'vertex', baseURL: config.baseURL ?? '',
+      project: config.project, location: config.location ?? 'us-central1',
+      capabilities: { streaming: true, tool_calling: true, structured_output: true },
+    };
+  },
+  azureOpenAI(config: { baseURL: string; apiKeyEnv?: string; apiVersion?: string }): ProviderConfig {
+    if (!config.baseURL.trim()) throw new Error('Azure OpenAI baseURL is required');
+    return {
+      protocol: 'azure-openai', name: 'azure-openai', baseURL: config.baseURL,
+      apiKeyEnv: config.apiKeyEnv ?? 'AZURE_OPENAI_API_KEY', apiVersion: config.apiVersion,
+      capabilities: { streaming: true, tool_calling: true, structured_output: true },
+    };
+  },
 };
+
+export interface WorkflowDefinition {
+  name: string;
+  version: string;
+  steps: Array<(input: unknown, previous: unknown, signal?: AbortSignal) => unknown | Promise<unknown>>;
+}
+
+export interface WorkflowRun {
+  id: string;
+  name: string;
+  version: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  input: unknown;
+  outputs: unknown[];
+  step: number;
+  attempts: number;
+  lease_token?: string;
+  error?: string;
+}
+
+/** Poll a shared tel-ai PostgreSQL workflow queue and execute local handlers. */
+export class WorkflowWorker {
+  private readonly definitions = new Map<string, WorkflowDefinition>();
+  constructor(definitions: WorkflowDefinition[], private readonly options: {
+    leaseSeconds?: number; retryDelaySeconds?: number; maxAttempts?: number;
+  } = {}) {
+    for (const definition of definitions) {
+      const key = `${definition.name}@${definition.version}`;
+      if (this.definitions.has(key)) throw new Error(`duplicate workflow definition ${key}`);
+      this.definitions.set(key, definition);
+    }
+    if ((options.leaseSeconds ?? 30) <= 0 || (options.retryDelaySeconds ?? 1) < 0 ||
+        !Number.isInteger(options.maxAttempts ?? 5) || (options.maxAttempts ?? 5) <= 0) {
+      throw new Error('leaseSeconds and maxAttempts must be positive; retryDelaySeconds cannot be negative');
+    }
+  }
+
+  async enqueue(name: string, version: string, input: unknown): Promise<string> {
+    const response = await this.command({ action: 'enqueue', name, version, input });
+    return String(response.id);
+  }
+
+  async get(id: string): Promise<WorkflowRun> { return await this.command({ action: 'get', id }) as WorkflowRun; }
+
+  async cancel(id: string, reason?: string): Promise<void> { await this.command({ action: 'cancel', id, reason }); }
+
+  async retry(id: string): Promise<void> { await this.command({ action: 'retry', id }); }
+
+  async runOnce(): Promise<boolean> {
+    const leaseMillis = Math.trunc((this.options.leaseSeconds ?? 30) * 1000);
+    const claim = await this.command({ action: 'claim', lease_millis: leaseMillis });
+    if (!claim.claimed) return false;
+    const run = claim.run as WorkflowRun;
+    const definition = this.definitions.get(`${run.name}@${run.version}`);
+    if (!definition) {
+      await this.commit(run, { failure: `workflow definition ${run.name}@${run.version} is unavailable`, terminal: true });
+      return true;
+    }
+    if (run.step >= definition.steps.length) { await this.commit(run, { done: true }); return true; }
+    const previous = run.step > 0 ? run.outputs[run.step - 1] : undefined;
+    const heartbeatMs = Math.max(250, leaseMillis / 3);
+    let heartbeatError: Error | undefined;
+    let heartbeatBusy = false;
+    const cancellation = new AbortController();
+    let rejectLeaseLost: (error: Error) => void = () => {};
+    const leaseLost = new Promise<never>((_resolve, reject) => { rejectLeaseLost = reject; });
+    const timer = setInterval(() => {
+      if (heartbeatBusy) return;
+      heartbeatBusy = true;
+      void this.command({ action: 'heartbeat', id: run.id, lease_token: run.lease_token, lease_millis: leaseMillis })
+        .catch((error: unknown) => {
+          heartbeatError = error instanceof Error ? error : new Error(String(error));
+          cancellation.abort(heartbeatError);
+          rejectLeaseLost(new Error('workflow lease heartbeat failed', { cause: heartbeatError }));
+          clearInterval(timer);
+        })
+        .finally(() => { heartbeatBusy = false; });
+    }, heartbeatMs);
+    let output: unknown;
+    let failure = '';
+    try {
+      output = await Promise.race([Promise.resolve(definition.steps[run.step](run.input, previous, cancellation.signal)), leaseLost]);
+      JSON.stringify(output);
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    } finally {
+      clearInterval(timer);
+      while (heartbeatBusy) await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    if (heartbeatError) throw new Error('workflow lease heartbeat failed', { cause: heartbeatError });
+    await this.commit(run, {
+      output, done: run.step + 1 >= definition.steps.length, failure,
+      terminal: Boolean(failure && run.attempts >= (this.options.maxAttempts ?? 5)),
+    });
+    return true;
+  }
+
+  async runForever(options: { pollIntervalSeconds?: number; signal?: AbortSignal; onError?: (error: Error) => void | Promise<void> } = {}): Promise<void> {
+    const poll = options.pollIntervalSeconds ?? 1;
+    if (poll <= 0) throw new Error('pollIntervalSeconds must be positive');
+    while (!options.signal?.aborted) {
+      let worked = false;
+      try { worked = await this.runOnce(); }
+      catch (error) {
+        const normalized = error instanceof Error ? error : new Error(String(error));
+        if (!options.onError) throw normalized;
+        await options.onError(normalized);
+      }
+      if (!worked) await new Promise<void>((resolve) => {
+        let timer: NodeJS.Timeout;
+        const cleanup = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', abort); };
+        const abort = () => { cleanup(); resolve(); };
+        timer = setTimeout(() => { cleanup(); resolve(); }, poll * 1000);
+        options.signal?.addEventListener('abort', abort, { once: true });
+      });
+    }
+  }
+
+  private async commit(run: WorkflowRun, result: { output?: unknown; done?: boolean; failure?: string; terminal?: boolean }): Promise<void> {
+    await this.command({ action: 'commit', id: run.id, lease_token: run.lease_token, output: result.output,
+      done: result.done ?? false, failure: result.failure ?? '', terminal: result.terminal ?? false,
+      retry_after_millis: Math.trunc((this.options.retryDelaySeconds ?? 1) * 1000) });
+  }
+
+  private async command(payload: Record<string, unknown>): Promise<Record<string, any>> {
+    const child = spawn(resolveEngine(), ['workflow'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    const exit = new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code) => code === 0 ? resolve() : reject(new Error(stderr || `tel workflow exited with status ${code}`)));
+    });
+    if (!child.stdin) throw new Error('could not open tel workflow input pipe');
+    await writeLine(child.stdin, payload);
+    await exit;
+    return JSON.parse(stdout) as Record<string, any>;
+  }
+}
 
 export interface ToolDefinition<TInput extends z.ZodType = z.ZodType> {
   name: string;
@@ -172,30 +355,81 @@ export function loadSkills(directory: string): Skill[] {
     const candidate = join(root, entry.name, 'SKILL.md');
     if (!existsSync(candidate)) continue;
     const skillPath = realpathSync(candidate);
-    if (!skillPath.startsWith(`${root}/`)) throw new Error(`skill path escapes the skills directory: ${entry.name}`);
+    const skillRelative = relative(root, skillPath);
+    if (!skillRelative || skillRelative === '..' || skillRelative.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(skillRelative)) {
+      throw new Error(`skill path escapes the skills directory: ${entry.name}`);
+    }
     const descriptor = openSync(skillPath, 'r');
     let header: string;
     try {
-      const buffer = Buffer.alloc(8192);
+    const buffer = Buffer.alloc(65536);
       const count = readSync(descriptor, buffer, 0, buffer.length, 0);
       header = buffer.subarray(0, count).toString('utf8');
     } finally {
       closeSync(descriptor);
     }
-    const match = header.match(/^---\s*\n([\s\S]*?)\n---\s*\n/);
-    if (!match) throw new Error(`skill ${entry.name} must start with YAML frontmatter`);
-    const fields = new Map<string, string>();
-    for (const line of match[1].split('\n')) {
-      const field = line.match(/^([\w-]+):\s*(.*?)\s*$/);
-      if (field) fields.set(field[1], field[2].replace(/^['"]|['"]$/g, ''));
-    }
-    const name = fields.get('name');
-    const description = fields.get('description');
-    if (!name || !description || names.has(name)) throw new Error(`skill ${entry.name} needs a unique name and description`);
+    const [name, description] = parseSkillMetadata(header, entry.name);
+    if (names.has(name)) throw new Error(`skill ${entry.name} has a duplicate name: ${name}`);
     names.add(name);
     skills.push(new Skill(name, description, skillPath));
   }
   return skills;
+}
+
+function parseSkillMetadata(content: string, directoryName: string): [string, string] {
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length < 3 || lines[0].trim() !== '---') throw new Error(`skill ${directoryName} must start with YAML frontmatter`);
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end < 0) throw new Error(`skill ${directoryName} has unterminated YAML frontmatter`);
+  const fields = new Map<string, string>();
+  let descriptionLines: string[] = [];
+  let descriptionStyle = '';
+  let collecting = false;
+  for (const line of lines.slice(1, end)) {
+    if (collecting) {
+      if (!line || /^[ \t]/.test(line)) { descriptionLines.push(line.trim()); continue; }
+      fields.set('description', finishYAMLBlock(descriptionLines, descriptionStyle));
+      collecting = false;
+    }
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const colon = line.indexOf(':');
+    if (colon < 0) continue;
+    const key = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    if (key === 'description' && ['>', '>-', '>+', '|', '|-', '|+'].includes(value)) {
+      collecting = true;
+      descriptionStyle = value[0];
+      descriptionLines = [];
+    } else if (key === 'name' || key === 'description') fields.set(key, parseYAMLString(value));
+  }
+  if (collecting) fields.set('description', finishYAMLBlock(descriptionLines, descriptionStyle));
+  const name = fields.get('name') ?? '';
+  const description = fields.get('description') ?? '';
+  const nameLength = [...name].length;
+  if (nameLength < 1 || nameLength > 64 || !/^[\p{Ll}\p{N}]+(?:-[\p{Ll}\p{N}]+)*$/u.test(name) || name !== directoryName) {
+    throw new Error(`skill name ${JSON.stringify(name)} must match directory ${JSON.stringify(directoryName)} and use lowercase letters, numbers, and single hyphens`);
+  }
+  if (!description.trim() || [...description].length > 1024) throw new Error(`skill ${name} requires a description of 1 to 1024 characters`);
+  return [name, description];
+}
+
+function parseYAMLString(value: string): string {
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    try { const decoded: unknown = JSON.parse(value); if (typeof decoded === 'string') return decoded; } catch { /* keep scalar text */ }
+  }
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'");
+  return (value.includes(' #') ? value.slice(0, value.indexOf(' #')) : value).trim();
+}
+
+function finishYAMLBlock(lines: string[], style: string): string {
+  if (style === '|') return lines.join('\n').trim();
+  const paragraphs: string[] = [];
+  let words: string[] = [];
+  const flush = () => { if (words.length) { paragraphs.push(words.join(' ')); words = []; } };
+  for (const line of lines) { if (!line) flush(); else words.push(line); }
+  flush();
+  return paragraphs.join('\n\n');
 }
 
 export class Thread<TOutput extends z.ZodType = z.ZodType> {
@@ -249,6 +483,7 @@ export class Thread<TOutput extends z.ZodType = z.ZodType> {
 
 export interface AgentEvent {
   type: string;
+  timestamp?: string;
   run_id?: string;
   step?: number;
   text?: string;
@@ -401,6 +636,10 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
         name: provider.name,
         base_url: provider.baseURL,
         api_key_env: provider.apiKeyEnv,
+        region: provider.region,
+        project: provider.project,
+        location: provider.location,
+        api_version: provider.apiVersion,
         capabilities: provider.capabilities,
       },
       tools: (this.config.tools ?? []).map((item) => ({

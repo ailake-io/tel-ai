@@ -10,9 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
-const maxSkillMetadataBytes = 8192
+const maxSkillMetadataBytes = 65536
 const maxSkillContentBytes = 256_000
 
 // Skill is a discovered Agent Skill. Discovery reads only its YAML frontmatter;
@@ -59,6 +60,9 @@ func LoadSkills(directory string) ([]Skill, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read skill %q metadata: %w", entry.Name(), err)
 		}
+		if name != entry.Name() {
+			return nil, fmt.Errorf("skill name %q must match its directory %q", name, entry.Name())
+		}
 		if _, exists := seen[name]; exists {
 			return nil, fmt.Errorf("duplicate skill name %q", name)
 		}
@@ -78,32 +82,124 @@ func readSkillMetadata(path string) (name, description string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	lines := strings.Split(string(content), "\n")
+	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
 	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
 		return "", "", errors.New("SKILL.md must start with YAML frontmatter")
 	}
 	closed := false
+	var descriptionBlock []string
+	descriptionStyle := byte(0)
+	collectingDescription := false
 	for _, line := range lines[1:] {
 		if strings.TrimSpace(line) == "---" {
 			closed = true
 			break
 		}
+		if collectingDescription {
+			if line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				descriptionBlock = append(descriptionBlock, strings.TrimSpace(line))
+				continue
+			}
+			collectingDescription = false
+			description = finishYAMLBlock(descriptionBlock, descriptionStyle)
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
 		key, value, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
-		value = strings.Trim(strings.TrimSpace(value), "\"'")
-		switch strings.TrimSpace(key) {
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		switch key {
 		case "name":
-			name = value
+			name = parseYAMLString(value)
 		case "description":
-			description = value
+			if value == ">" || value == ">-" || value == ">+" || value == "|" || value == "|-" || value == "|+" {
+				collectingDescription = true
+				descriptionStyle = value[0]
+				descriptionBlock = nil
+			} else {
+				description = parseYAMLString(value)
+			}
 		}
 	}
-	if !closed || name == "" || description == "" {
+	if collectingDescription {
+		description = finishYAMLBlock(descriptionBlock, descriptionStyle)
+	}
+	if !closed || name == "" || strings.TrimSpace(description) == "" {
 		return "", "", errors.New("frontmatter needs name and description")
 	}
+	if !validSkillName(name) {
+		return "", "", fmt.Errorf("skill name %q must contain lowercase letters, numbers, and single hyphens only", name)
+	}
+	if len([]rune(description)) > 1024 {
+		return "", "", errors.New("skill description exceeds 1024 characters")
+	}
 	return name, description, nil
+}
+
+func parseYAMLString(value string) string {
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		var decoded string
+		if json.Unmarshal([]byte(value), &decoded) == nil {
+			return decoded
+		}
+	}
+	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
+		return strings.ReplaceAll(value[1:len(value)-1], "''", "'")
+	}
+	if comment := strings.Index(value, " #"); comment >= 0 {
+		value = value[:comment]
+	}
+	return strings.TrimSpace(value)
+}
+
+func finishYAMLBlock(lines []string, style byte) string {
+	if style == '|' {
+		return strings.TrimSpace(strings.Join(lines, "\n"))
+	}
+	var paragraphs []string
+	var words []string
+	flush := func() {
+		if len(words) > 0 {
+			paragraphs = append(paragraphs, strings.Join(words, " "))
+			words = nil
+		}
+	}
+	for _, line := range lines {
+		if line == "" {
+			flush()
+		} else {
+			words = append(words, line)
+		}
+	}
+	flush()
+	return strings.Join(paragraphs, "\n\n")
+}
+
+func validSkillName(name string) bool {
+	runes := []rune(name)
+	if len(runes) == 0 || len(runes) > 64 || runes[0] == '-' || runes[len(runes)-1] == '-' {
+		return false
+	}
+	previousHyphen := false
+	for _, r := range runes {
+		if r == '-' {
+			if previousHyphen {
+				return false
+			}
+			previousHyphen = true
+			continue
+		}
+		if !unicode.IsLower(r) && !unicode.IsDigit(r) {
+			return false
+		}
+		previousHyphen = false
+	}
+	return true
 }
 
 // Instructions reads the full SKILL.md only when the caller activates it.
