@@ -1,0 +1,204 @@
+package tel
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const maxSkillMetadataBytes = 8192
+const maxSkillContentBytes = 256_000
+
+// Skill is a discovered Agent Skill. Discovery reads only its YAML frontmatter;
+// instructions and referenced text files are loaded on activation.
+type Skill struct {
+	Name        string
+	Description string
+	Path        string
+}
+
+// LoadSkills discovers immediate child directories containing SKILL.md files.
+func LoadSkills(directory string) ([]Skill, error) {
+	root, err := filepath.Abs(directory)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, fmt.Errorf("read skills directory: %w", err)
+	}
+	var skills []Skill
+	seen := make(map[string]struct{})
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(root, entry.Name(), "SKILL.md")
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("skill %q must contain a regular SKILL.md file", entry.Name())
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve skill %q: %w", entry.Name(), err)
+		}
+		dir, err := filepath.EvalSymlinks(filepath.Join(root, entry.Name()))
+		if err != nil || !withinPath(dir, resolved) {
+			return nil, fmt.Errorf("skill %q escapes its directory", entry.Name())
+		}
+		name, description, err := readSkillMetadata(resolved)
+		if err != nil {
+			return nil, fmt.Errorf("read skill %q metadata: %w", entry.Name(), err)
+		}
+		if _, exists := seen[name]; exists {
+			return nil, fmt.Errorf("duplicate skill name %q", name)
+		}
+		seen[name] = struct{}{}
+		skills = append(skills, Skill{Name: name, Description: description, Path: resolved})
+	}
+	return skills, nil
+}
+
+func readSkillMetadata(path string) (name, description string, err error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", "", err
+	}
+	defer file.Close()
+	content, err := io.ReadAll(io.LimitReader(file, maxSkillMetadataBytes))
+	if err != nil {
+		return "", "", err
+	}
+	lines := strings.Split(string(content), "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return "", "", errors.New("SKILL.md must start with YAML frontmatter")
+	}
+	closed := false
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) == "---" {
+			closed = true
+			break
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.Trim(strings.TrimSpace(value), "\"'")
+		switch strings.TrimSpace(key) {
+		case "name":
+			name = value
+		case "description":
+			description = value
+		}
+	}
+	if !closed || name == "" || description == "" {
+		return "", "", errors.New("frontmatter needs name and description")
+	}
+	return name, description, nil
+}
+
+// Instructions reads the full SKILL.md only when the caller activates it.
+func (s Skill) Instructions() (string, error) {
+	content, err := os.ReadFile(s.Path)
+	if err != nil {
+		return "", err
+	}
+	if len(content) > maxSkillContentBytes {
+		return "", fmt.Errorf("skill %q exceeds the %d-byte load limit", s.Name, maxSkillContentBytes)
+	}
+	return string(content), nil
+}
+
+// ReadResource loads a text file confined to this skill directory.
+func (s Skill) ReadResource(relative string) (string, error) {
+	if filepath.IsAbs(relative) {
+		return "", errors.New("skill resource path must be relative")
+	}
+	root, err := filepath.EvalSymlinks(filepath.Dir(s.Path))
+	if err != nil {
+		return "", err
+	}
+	target, err := filepath.EvalSymlinks(filepath.Join(root, relative))
+	if err != nil {
+		return "", err
+	}
+	if target == root || !withinPath(root, target) {
+		return "", errors.New("skill resource must stay inside its skill directory")
+	}
+	content, err := os.ReadFile(target)
+	if err != nil {
+		return "", err
+	}
+	if len(content) > maxSkillContentBytes {
+		return "", fmt.Errorf("skill resource exceeds the %d-byte load limit", maxSkillContentBytes)
+	}
+	return string(content), nil
+}
+
+func withinPath(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
+}
+
+func newSkillTool(skills []Skill) (Tool, error) {
+	if len(skills) == 0 {
+		return Tool{}, errors.New("at least one skill is required")
+	}
+	names := make([]string, 0, len(skills))
+	byName := make(map[string]Skill, len(skills))
+	for _, skill := range skills {
+		if skill.Name == "" || skill.Description == "" {
+			return Tool{}, errors.New("skill name and description are required")
+		}
+		if _, exists := byName[skill.Name]; exists {
+			return Tool{}, fmt.Errorf("duplicate skill name %q", skill.Name)
+		}
+		names = append(names, skill.Name)
+		byName[skill.Name] = skill
+	}
+	encodedNames, _ := json.Marshal(names)
+	schema, _ := json.Marshal(map[string]any{
+		"type": "object", "properties": map[string]any{
+			"skill":    map[string]any{"type": "string", "enum": json.RawMessage(encodedNames)},
+			"resource": map[string]any{"type": "string"},
+		},
+		"required": []string{"skill"}, "additionalProperties": false,
+	})
+	return Tool{
+		Name: "activate_skill", Description: "Load full instructions or a relative reference file for a relevant skill.",
+		InputSchema: schema,
+		Execute: func(_ context.Context, input json.RawMessage) (json.RawMessage, error) {
+			var request struct {
+				Skill    string `json:"skill"`
+				Resource string `json:"resource"`
+			}
+			if err := json.NewDecoder(bytes.NewReader(input)).Decode(&request); err != nil {
+				return nil, fmt.Errorf("decode skill activation: %w", err)
+			}
+			selected, exists := byName[request.Skill]
+			if !exists {
+				return nil, fmt.Errorf("unknown skill %q", request.Skill)
+			}
+			var content string
+			var err error
+			if request.Resource != "" {
+				content, err = selected.ReadResource(request.Resource)
+			} else {
+				content, err = selected.Instructions()
+			}
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(content)
+		},
+	}, nil
+}

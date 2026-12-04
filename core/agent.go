@@ -1,0 +1,690 @@
+// Package tel exposes the in-process Go API for building and running agents.
+package tel
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tel-ai/tel/core/internal/budget"
+	"github.com/tel-ai/tel/core/providers"
+)
+
+var ErrInvalidAgent = errors.New("invalid agent configuration")
+
+type Tool struct {
+	Name                 string
+	Description          string
+	InputSchema          json.RawMessage
+	Execute              func(context.Context, json.RawMessage) (json.RawMessage, error)
+	Delegates            bool
+	SerializedDelegation bool
+}
+
+type AgentConfig struct {
+	Name               string
+	Model              string
+	Provider           providers.Provider
+	RetryPolicy        providers.RetryPolicy
+	Instructions       string
+	Tools              []Tool
+	Skills             []Skill
+	OutputSchema       json.RawMessage
+	MaxSteps           uint32
+	MaxOutputTokens    uint32
+	Timeout            time.Duration
+	MaxParallelTools   uint32
+	MaxDelegationDepth uint32
+	Temperature        *float64
+	Stream             bool
+	TraceStore         TraceStore
+	CheckpointStore    CheckpointStore
+	Memory             ConversationStore
+	MemoryMaxMessages  uint32
+}
+
+type Agent struct {
+	config AgentConfig
+	tools  map[string]Tool
+}
+
+type RunResult struct {
+	RunID      string          `json:"run_id"`
+	Output     string          `json:"output"`
+	Steps      uint32          `json:"steps"`
+	Usage      providers.Usage `json:"usage"`
+	Partial    bool            `json:"partial,omitempty"`
+	StopReason string          `json:"stop_reason,omitempty"`
+}
+
+type Event struct {
+	RunID     string          `json:"run_id"`
+	Type      string          `json:"type"`
+	Step      uint32          `json:"step,omitempty"`
+	Text      string          `json:"text,omitempty"`
+	Tool      string          `json:"tool,omitempty"`
+	CallID    string          `json:"call_id,omitempty"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Usage     providers.Usage `json:"usage,omitempty"`
+	Error     string          `json:"error,omitempty"`
+}
+
+func NewAgent(config AgentConfig) (*Agent, error) {
+	if config.Provider == nil || config.Model == "" || config.MaxSteps == 0 || config.MaxOutputTokens == 0 || config.Timeout <= 0 {
+		return nil, fmt.Errorf("%w: provider, model, max steps, output-token limit, and timeout are required", ErrInvalidAgent)
+	}
+	if config.RetryPolicy.MaxAttempts > 1 {
+		provider, err := providers.WithRetry(config.Provider, config.RetryPolicy)
+		if err != nil {
+			return nil, fmt.Errorf("configure provider retries: %w", err)
+		}
+		config.Provider = provider
+	}
+	if len(config.Skills) > 0 {
+		skillTool, err := newSkillTool(config.Skills)
+		if err != nil {
+			return nil, fmt.Errorf("configure skills: %w", err)
+		}
+		config.Tools = append(config.Tools, skillTool)
+		var catalog strings.Builder
+		catalog.WriteString("\n\nAvailable skills (activate only when relevant using activate_skill):")
+		for _, skill := range config.Skills {
+			fmt.Fprintf(&catalog, "\n- %s: %s", skill.Name, skill.Description)
+		}
+		config.Instructions += catalog.String()
+	}
+	if len(config.OutputSchema) > 0 && !config.Provider.Capabilities(config.Model).StructuredOutput {
+		return nil, fmt.Errorf("%w: provider does not declare structured-output support", ErrInvalidAgent)
+	}
+	if len(config.Tools) > 0 && !config.Provider.Capabilities(config.Model).ToolCalling {
+		return nil, fmt.Errorf("%w: provider does not declare tool-calling support", ErrInvalidAgent)
+	}
+	if config.Stream && !config.Provider.Capabilities(config.Model).Streaming {
+		return nil, fmt.Errorf("%w: provider does not declare streaming support", ErrInvalidAgent)
+	}
+	if config.MaxParallelTools == 0 {
+		config.MaxParallelTools = 8
+	}
+	tools := make(map[string]Tool, len(config.Tools))
+	for _, tool := range config.Tools {
+		if tool.Name == "" || tool.Execute == nil {
+			return nil, fmt.Errorf("%w: each tool needs a name and executor", ErrInvalidAgent)
+		}
+		if _, exists := tools[tool.Name]; exists {
+			return nil, fmt.Errorf("%w: duplicate tool %q", ErrInvalidAgent, tool.Name)
+		}
+		if tool.Delegates && config.MaxDelegationDepth == 0 {
+			return nil, fmt.Errorf("%w: delegated tools require max delegation depth", ErrInvalidAgent)
+		}
+		tools[tool.Name] = tool
+	}
+	return &Agent{config: config, tools: tools}, nil
+}
+
+// Run executes one bounded agent turn sequence. Tool calls in a single model
+// response run concurrently, and their results are added to history in order.
+func (a *Agent) Run(ctx context.Context, input string, onEvent func(Event)) (RunResult, error) {
+	return a.RunWithHistory(ctx, input, nil, onEvent)
+}
+
+// RunInThread keeps a bounded user/assistant history for the supplied thread.
+// Pass an empty thread ID to run without reading or writing conversation memory.
+func (a *Agent) RunInThread(ctx context.Context, threadID, input string, onEvent func(Event)) (RunResult, error) {
+	var history []ConversationMessage
+	if threadID != "" && a.config.Memory != nil {
+		var err error
+		history, err = a.config.Memory.Load(threadID)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("load conversation memory: %w", err)
+		}
+	}
+	return a.runWithHistory(ctx, threadID, input, history, onEvent)
+}
+
+// RunWithHistory runs with caller-managed conversation history. It is intended
+// for language SDKs that persist threads in their own process.
+func (a *Agent) RunWithHistory(ctx context.Context, input string, history []ConversationMessage, onEvent func(Event)) (RunResult, error) {
+	return a.runWithHistory(ctx, "", input, history, onEvent)
+}
+
+// RunWithThreadHistory runs with caller-managed conversation history while
+// associating any checkpoints with threadID.
+func (a *Agent) RunWithThreadHistory(ctx context.Context, threadID, input string, history []ConversationMessage, onEvent func(Event)) (RunResult, error) {
+	return a.runWithHistory(ctx, threadID, input, history, onEvent)
+}
+
+// Resume continues a saved run using the current agent configuration. Calls
+// whose results were checkpointed are reused; unfinished calls may run again.
+func (a *Agent) Resume(ctx context.Context, runID string, onEvent func(Event)) (RunResult, error) {
+	if a.config.CheckpointStore == nil {
+		return RunResult{}, errors.New("agent has no checkpoint store configured")
+	}
+	if claimer, ok := a.config.CheckpointStore.(CheckpointClaimer); ok {
+		release, err := claimer.Claim(runID)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("claim run checkpoint: %w", err)
+		}
+		defer release()
+	}
+	checkpoint, err := a.config.CheckpointStore.Load(runID)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("load run checkpoint: %w", err)
+	}
+	checkpoint.mu = &sync.Mutex{}
+	checkpoint.persisted = true
+	if checkpoint.RunID != runID || !validCheckpointFingerprint(checkpoint.AgentFingerprint) {
+		return RunResult{}, errors.New("invalid run checkpoint metadata")
+	}
+	fingerprint := a.fingerprint()
+	if checkpoint.AgentFingerprint != fingerprint {
+		return RunResult{}, errors.New("cannot resume run: agent configuration changed")
+	}
+	if checkpoint.Model != a.config.Model || checkpoint.Provider != a.config.Provider.Name() {
+		return RunResult{}, errors.New("cannot resume run: provider or model changed")
+	}
+	return a.runCheckpointed(ctx, checkpoint.ThreadID, checkpoint.Input, checkpoint.History, &checkpoint, onEvent)
+}
+
+func (a *Agent) runWithHistory(ctx context.Context, threadID, input string, history []ConversationMessage, onEvent func(Event)) (RunResult, error) {
+	return a.runCheckpointed(ctx, threadID, input, history, nil, onEvent)
+}
+
+func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, history []ConversationMessage, checkpoint *RunCheckpoint, onEvent func(Event)) (RunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	control, nested := ctx.Value(runControlKey{}).(*runControl)
+	if !nested && a.config.MaxDelegationDepth > 0 {
+		control = &runControl{maxDepth: a.config.MaxDelegationDepth, maxSteps: a.config.MaxSteps, maxOutputTokens: a.config.MaxOutputTokens}
+		ctx = context.WithValue(ctx, runControlKey{}, control)
+	}
+	if checkpoint != nil && control != nil {
+		control.restore(checkpoint.ControlSteps, checkpoint.ControlInputTokens, checkpoint.ControlOutputTokens)
+	}
+	depth := delegationDepth(ctx)
+	if control != nil && depth > control.maxDepth {
+		return RunResult{}, fmt.Errorf("agent delegation depth %d exceeds maximum %d", depth, control.maxDepth)
+	}
+	baseSteps, baseInputTokens, baseOutputTokens := uint32(0), uint32(0), uint32(0)
+	if control != nil && checkpoint == nil {
+		baseSteps, baseInputTokens, baseOutputTokens = control.totals()
+	}
+	maxMessages := a.config.MemoryMaxMessages
+	if maxMessages == 0 {
+		maxMessages = 20
+	}
+	if uint32(len(history)) > maxMessages {
+		history = history[len(history)-int(maxMessages):]
+	}
+	runID := ""
+	if checkpoint == nil {
+		var err error
+		runID, err = newRunID()
+		if err != nil {
+			return RunResult{}, fmt.Errorf("create run ID: %w", err)
+		}
+		if a.config.CheckpointStore != nil {
+			checkpoint = &RunCheckpoint{
+				RunID: runID, AgentFingerprint: a.fingerprint(), Model: a.config.Model,
+				Provider: a.config.Provider.Name(), ThreadID: threadID, Input: input, History: append([]ConversationMessage(nil), history...),
+				Messages:              initialMessages(a.config.Instructions, history, input),
+				CompletedToolMessages: make(map[string]providers.Message), StartedAt: time.Now().UTC(),
+				mu: &sync.Mutex{},
+			}
+		}
+	} else {
+		runID = checkpoint.RunID
+	}
+	started := time.Now().UTC()
+	if checkpoint != nil && !checkpoint.StartedAt.IsZero() {
+		started = checkpoint.StartedAt
+	}
+	trace := Trace{
+		RunID: runID, AgentName: a.config.Name, Model: a.config.Model,
+		Provider: a.config.Provider.Name(), Instructions: a.config.Instructions,
+		Input: input, StartedAt: started, MaxSteps: a.config.MaxSteps,
+		MaxOutputTokens: a.config.MaxOutputTokens, TimeoutNanos: int64(a.config.Timeout),
+		OutputSchema: append(json.RawMessage(nil), a.config.OutputSchema...),
+	}
+	if checkpoint != nil {
+		trace.Events = append(trace.Events, checkpoint.Events...)
+	}
+	for _, tool := range a.config.Tools {
+		trace.Tools = append(trace.Tools, TraceTool{
+			Name: tool.Name, Description: tool.Description,
+			InputSchema: append(json.RawMessage(nil), tool.InputSchema...),
+		})
+	}
+	var eventMu sync.Mutex
+	emit := func(event Event) {
+		eventMu.Lock()
+		trace.Events = append(trace.Events, event)
+		if checkpoint != nil {
+			checkpoint.mu.Lock()
+			checkpoint.Events = append(checkpoint.Events, event)
+			checkpoint.mu.Unlock()
+		}
+		eventMu.Unlock()
+		if onEvent != nil {
+			onEvent(event)
+		}
+	}
+	if checkpoint == nil {
+		emit(Event{RunID: runID, Type: "run.started"})
+	} else if len(checkpoint.Events) == 0 {
+		emit(Event{RunID: runID, Type: "run.started"})
+	} else if checkpoint != nil {
+		emit(Event{RunID: runID, Type: "run.resumed"})
+	}
+	result, runErr := a.run(ctx, input, history, runID, emit, checkpoint)
+	if control != nil {
+		totalSteps, totalInputTokens, totalOutputTokens := control.totals()
+		result.Steps = totalSteps - baseSteps
+		result.Usage = providers.Usage{InputTokens: totalInputTokens - baseInputTokens, OutputTokens: totalOutputTokens - baseOutputTokens}
+	}
+	if runErr == nil && threadID != "" && a.config.Memory != nil {
+		history = append(history, ConversationMessage{Role: "user", Content: input}, ConversationMessage{Role: "assistant", Content: result.Output})
+		maxMessages := a.config.MemoryMaxMessages
+		if maxMessages == 0 {
+			maxMessages = 20
+		}
+		if uint32(len(history)) > maxMessages {
+			history = history[len(history)-int(maxMessages):]
+		}
+		if saveErr := a.config.Memory.Save(threadID, history); saveErr != nil {
+			runErr = fmt.Errorf("save conversation memory: %w", saveErr)
+		}
+	}
+	trace.FinishedAt = time.Now().UTC()
+	trace.Result = result
+	if runErr != nil {
+		trace.Error = runErr.Error()
+	}
+	if a.config.TraceStore != nil {
+		if saveErr := a.config.TraceStore.Save(trace); saveErr != nil {
+			if runErr == nil {
+				runErr = fmt.Errorf("save run trace: %w", saveErr)
+			} else {
+				runErr = errors.Join(runErr, fmt.Errorf("save run trace: %w", saveErr))
+			}
+		}
+	}
+	if runErr == nil && checkpoint != nil {
+		if err := a.config.CheckpointStore.Delete(runID); err != nil {
+			runErr = fmt.Errorf("delete completed run checkpoint: %w", err)
+		}
+	}
+	return result, runErr
+}
+
+func (a *Agent) run(ctx context.Context, input string, history []ConversationMessage, runID string, onEvent func(Event), checkpoint *RunCheckpoint) (RunResult, error) {
+	var err error
+	result := RunResult{RunID: runID}
+	initialSteps := uint32(0)
+	if checkpoint != nil {
+		result.Steps = checkpoint.Steps
+		result.Usage = checkpoint.Usage
+		initialSteps = checkpoint.Steps
+	}
+	if initialSteps >= a.config.MaxSteps && (checkpoint == nil || len(checkpoint.PendingToolCalls) == 0) {
+		return a.fail(result, onEvent, fmt.Errorf("run step budget exhausted: used %d, maximum is %d", initialSteps, a.config.MaxSteps))
+	}
+	remainingSteps := a.config.MaxSteps - initialSteps
+	if remainingSteps == 0 {
+		remainingSteps = 1 // allow pending tools to settle, then the loop enforces the total limit
+	}
+	budgeted, err := budget.New(ctx, budget.Limits{MaxSteps: remainingSteps, Timeout: a.config.Timeout})
+	if err != nil {
+		return result, err
+	}
+	defer budgeted.Close()
+	messages := initialMessages(a.config.Instructions, history, input)
+	outputBudgetRemaining := a.config.MaxOutputTokens
+	if checkpoint != nil {
+		if len(checkpoint.Messages) == 0 {
+			return a.fail(result, onEvent, errors.New("run checkpoint has no messages"))
+		}
+		messages = append([]providers.Message(nil), checkpoint.Messages...)
+		if checkpoint.Usage.OutputTokens > a.config.MaxOutputTokens {
+			return a.fail(result, onEvent, errors.New("run checkpoint already exceeds the configured output-token limit"))
+		}
+		outputBudgetRemaining -= checkpoint.Usage.OutputTokens
+		if control, ok := budgeted.Context().Value(runControlKey{}).(*runControl); ok {
+			_, _, usedOutput := control.totals()
+			if usedOutput > 0 {
+				if usedOutput > a.config.MaxOutputTokens {
+					return a.fail(result, onEvent, errors.New("run checkpoint exceeds the shared output-token limit"))
+				}
+				outputBudgetRemaining = a.config.MaxOutputTokens - usedOutput
+			}
+		}
+		if !checkpoint.persisted {
+			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+				return a.fail(result, onEvent, fmt.Errorf("persist run checkpoint: %w", err))
+			}
+		}
+	}
+	providerTools := make([]providers.Tool, len(a.config.Tools))
+	for i, tool := range a.config.Tools {
+		providerTools[i] = providers.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema}
+	}
+	if checkpoint != nil && len(checkpoint.PendingToolCalls) > 0 {
+		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, checkpoint.PendingToolCalls, onEvent, checkpoint)
+		if err != nil {
+			return a.fail(result, onEvent, err)
+		}
+		messages = append(messages, toolMessages...)
+		checkpoint.Messages = append([]providers.Message(nil), messages...)
+		checkpoint.PendingToolCalls = nil
+		checkpoint.CompletedToolMessages = nil
+		if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+			return a.fail(result, onEvent, fmt.Errorf("persist resumed tool results: %w", err))
+		}
+	}
+
+	for {
+		if result.Steps >= a.config.MaxSteps {
+			return a.fail(result, onEvent, fmt.Errorf("run step budget exhausted: used %d, maximum is %d", result.Steps, a.config.MaxSteps))
+		}
+		if err := budgeted.ConsumeStep(); err != nil {
+			return a.fail(result, onEvent, err)
+		}
+		if control, ok := budgeted.Context().Value(runControlKey{}).(*runControl); ok {
+			if err := control.consumeStep(); err != nil {
+				return a.fail(result, onEvent, err)
+			}
+		}
+		result.Steps = initialSteps + budgeted.Steps()
+		if onEvent != nil {
+			onEvent(Event{RunID: runID, Type: "step.started", Step: result.Steps})
+		}
+		if outputBudgetRemaining == 0 {
+			return a.fail(result, onEvent, errors.New("run output-token budget exhausted"))
+		}
+		if checkpoint != nil {
+			checkpoint.Steps = result.Steps
+			checkpoint.Usage = result.Usage
+			checkpoint.Messages = append([]providers.Message(nil), messages...)
+			if !checkpoint.persisted {
+				if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+					return a.fail(result, onEvent, fmt.Errorf("persist run checkpoint before provider request: %w", err))
+				}
+			}
+		}
+		requestTokenBudget := outputBudgetRemaining
+		request := providers.Request{
+			Model: a.config.Model, Messages: messages, Tools: providerTools,
+			OutputSchema: a.config.OutputSchema, MaxOutputTokens: requestTokenBudget,
+			Temperature: a.config.Temperature,
+		}
+		response, err := a.generate(budgeted.Context(), request, onEvent, runID)
+		if err != nil {
+			return a.fail(result, onEvent, err)
+		}
+		result.Usage.InputTokens += response.Usage.InputTokens
+		if control, ok := budgeted.Context().Value(runControlKey{}).(*runControl); ok {
+			if err := control.consumeUsage(response.Usage.InputTokens, response.Usage.OutputTokens); err != nil {
+				result.Usage.OutputTokens += response.Usage.OutputTokens
+				return a.fail(result, onEvent, err)
+			}
+		}
+		if response.Usage.OutputTokens > requestTokenBudget {
+			result.Usage.OutputTokens += response.Usage.OutputTokens
+			return a.fail(result, onEvent, errors.New("provider exceeded run output-token budget"))
+		}
+		if response.Usage.OutputTokens > 0 {
+			outputBudgetRemaining -= response.Usage.OutputTokens
+			result.Usage.OutputTokens += response.Usage.OutputTokens
+		} else if len(response.ToolCalls) > 0 {
+			return a.fail(result, onEvent, errors.New("provider omitted output-token usage; cannot safely continue tool loop"))
+		}
+		result.StopReason = response.StopReason
+		if len(response.ToolCalls) == 0 {
+			if len(a.config.OutputSchema) > 0 && !json.Valid([]byte(response.Text)) {
+				return a.fail(result, onEvent, errors.New("provider returned invalid structured JSON"))
+			}
+			result.Output = response.Text
+			if onEvent != nil {
+				onEvent(Event{RunID: runID, Type: "run.completed", Text: result.Output, Usage: result.Usage})
+			}
+			return result, nil
+		}
+		messages = append(messages, providers.Message{Role: "assistant", Content: response.Text, ToolCalls: response.ToolCalls})
+		if checkpoint != nil {
+			checkpoint.Steps = result.Steps
+			checkpoint.Usage = result.Usage
+			checkpoint.Messages = append([]providers.Message(nil), messages...)
+			checkpoint.PendingToolCalls = append([]providers.ToolCall(nil), response.ToolCalls...)
+			checkpoint.CompletedToolMessages = make(map[string]providers.Message, len(response.ToolCalls))
+			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+				return a.fail(result, onEvent, fmt.Errorf("persist pending tool calls: %w", err))
+			}
+		}
+		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, response.ToolCalls, onEvent, checkpoint)
+		if err != nil {
+			return a.fail(result, onEvent, err)
+		}
+		messages = append(messages, toolMessages...)
+		if checkpoint != nil {
+			checkpoint.Messages = append([]providers.Message(nil), messages...)
+			checkpoint.PendingToolCalls = nil
+			checkpoint.CompletedToolMessages = nil
+			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+				return a.fail(result, onEvent, fmt.Errorf("persist completed tools: %w", err))
+			}
+		}
+	}
+}
+
+func (a *Agent) generate(ctx context.Context, request providers.Request, onEvent func(Event), runID string) (providers.Response, error) {
+	if !a.config.Stream {
+		return a.config.Provider.Generate(ctx, request)
+	}
+	streamer, ok := a.config.Provider.(providers.StreamProvider)
+	if !ok {
+		return providers.Response{}, fmt.Errorf("provider %q declares streaming but does not implement it", a.config.Provider.Name())
+	}
+	return streamer.Stream(ctx, request, func(chunk providers.Chunk) error {
+		if onEvent != nil && chunk.TextDelta != "" {
+			onEvent(Event{RunID: runID, Type: "text.delta", Text: chunk.TextDelta})
+		}
+		return nil
+	})
+}
+
+func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, calls []providers.ToolCall, onEvent func(Event), checkpoint *RunCheckpoint) ([]providers.Message, error) {
+	completed := make(map[string]providers.Message)
+	if checkpoint != nil {
+		for id, message := range checkpoint.CompletedToolMessages {
+			completed[id] = message
+		}
+	}
+	var checkpointMu sync.Mutex
+	for _, call := range calls {
+		if _, ok := a.tools[call.Name]; !ok {
+			return nil, fmt.Errorf("provider requested unknown tool %q", call.Name)
+		}
+		if call.ID == "" {
+			return nil, fmt.Errorf("provider returned empty tool call ID for %q", call.Name)
+		}
+		if !json.Valid(call.Arguments) {
+			return nil, fmt.Errorf("provider returned invalid JSON arguments for tool %q", call.Name)
+		}
+	}
+	for i := range calls {
+		for j := i + 1; j < len(calls); j++ {
+			if calls[i].ID == calls[j].ID {
+				return nil, fmt.Errorf("provider returned duplicate tool call ID %q", calls[i].ID)
+			}
+		}
+	}
+	type toolResult struct {
+		message providers.Message
+		err     error
+	}
+	results := make([]toolResult, len(calls))
+	semaphore := make(chan struct{}, a.config.MaxParallelTools)
+	var wg sync.WaitGroup
+	for i, call := range calls {
+		if onEvent != nil {
+			if _, alreadyCompleted := completed[call.ID]; !alreadyCompleted {
+				onEvent(Event{RunID: runID, Type: "tool.started", Step: step, Tool: call.Name, CallID: call.ID, Arguments: call.Arguments})
+			}
+		}
+		wg.Add(1)
+		go func(index int, invocation providers.ToolCall) {
+			defer wg.Done()
+			if previous, ok := completed[invocation.ID]; ok {
+				results[index] = toolResult{message: previous}
+				return
+			}
+			select {
+			case semaphore <- struct{}{}:
+			case <-ctx.Done():
+				results[index].err = ctx.Err()
+				return
+			}
+			defer func() { <-semaphore }()
+			tool := a.tools[invocation.Name]
+			toolCtx := ctx
+			var control *runControl
+			if tool.Delegates {
+				var ok bool
+				control, ok = ctx.Value(runControlKey{}).(*runControl)
+				if !ok {
+					results[index].err = errors.New("delegated tool has no shared run budget")
+					return
+				}
+				depth := delegationDepth(ctx)
+				if depth >= control.maxDepth {
+					results[index].err = fmt.Errorf("maximum agent delegation depth %d reached", control.maxDepth)
+					return
+				}
+				toolCtx = context.WithValue(ctx, delegationDepthKey{}, depth+1)
+			}
+			if tool.SerializedDelegation && control != nil {
+				control.delegateMu.Lock()
+				defer control.delegateMu.Unlock()
+			}
+			output, err := tool.Execute(toolCtx, invocation.Arguments)
+			if err != nil {
+				if ctx.Err() != nil {
+					results[index].err = ctx.Err()
+					return
+				}
+				output, _ = json.Marshal(map[string]string{"error": err.Error()})
+			} else if !json.Valid(output) {
+				output, _ = json.Marshal(string(output))
+			}
+			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: string(output)}
+			if checkpoint != nil {
+				checkpointMu.Lock()
+				checkpoint.CompletedToolMessages[invocation.ID] = message
+				persistErr := a.saveCheckpoint(ctx, checkpoint)
+				checkpointMu.Unlock()
+				if persistErr != nil {
+					results[index].err = fmt.Errorf("persist completed tool %s: %w", invocation.Name, persistErr)
+					return
+				}
+			}
+			results[index] = toolResult{message: message}
+		}(i, call)
+	}
+	wg.Wait()
+	messages := make([]providers.Message, len(calls))
+	for i, result := range results {
+		if result.err != nil {
+			return nil, result.err
+		}
+		messages[i] = result.message
+		if onEvent != nil {
+			onEvent(Event{RunID: runID, Type: "tool.completed", Step: step, Tool: calls[i].Name, CallID: calls[i].ID, Text: result.message.Content})
+		}
+	}
+	return messages, nil
+}
+
+func (a *Agent) fail(result RunResult, onEvent func(Event), err error) (RunResult, error) {
+	result.Partial = result.Output != "" || result.Steps > 0 ||
+		result.Usage.InputTokens > 0 || result.Usage.OutputTokens > 0
+	if onEvent != nil {
+		onEvent(Event{RunID: result.RunID, Type: "run.failed", Error: err.Error(), Usage: result.Usage})
+	}
+	return result, err
+}
+
+func newRunID() (string, error) {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(value[:]), nil
+}
+
+func initialMessages(instructions string, history []ConversationMessage, input string) []providers.Message {
+	messages := make([]providers.Message, 0, len(history)+2)
+	if instructions != "" {
+		messages = append(messages, providers.Message{Role: "system", Content: instructions})
+	}
+	for _, message := range history {
+		messages = append(messages, providers.Message{Role: message.Role, Content: message.Content})
+	}
+	return append(messages, providers.Message{Role: "user", Content: input})
+}
+
+func (a *Agent) saveCheckpoint(ctx context.Context, checkpoint *RunCheckpoint) error {
+	if checkpoint == nil || a.config.CheckpointStore == nil {
+		return nil
+	}
+	if checkpoint.mu == nil {
+		checkpoint.mu = &sync.Mutex{}
+	}
+	checkpoint.mu.Lock()
+	defer checkpoint.mu.Unlock()
+	if control, ok := ctx.Value(runControlKey{}).(*runControl); ok {
+		checkpoint.ControlSteps, checkpoint.ControlInputTokens, checkpoint.ControlOutputTokens = control.totals()
+	}
+	if err := a.config.CheckpointStore.Save(*checkpoint); err != nil {
+		return err
+	}
+	checkpoint.persisted = true
+	return nil
+}
+
+func (a *Agent) fingerprint() string {
+	type fingerprintTool struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		InputSchema json.RawMessage `json:"input_schema,omitempty"`
+		Delegates   bool            `json:"delegates,omitempty"`
+	}
+	tools := make([]fingerprintTool, 0, len(a.config.Tools))
+	for _, tool := range a.config.Tools {
+		tools = append(tools, fingerprintTool{
+			Name: tool.Name, Description: tool.Description,
+			InputSchema: tool.InputSchema, Delegates: tool.Delegates,
+		})
+	}
+	value, _ := json.Marshal(struct {
+		Model        string            `json:"model"`
+		Provider     string            `json:"provider"`
+		Instructions string            `json:"instructions"`
+		OutputSchema json.RawMessage   `json:"output_schema,omitempty"`
+		Tools        []fingerprintTool `json:"tools"`
+		Temperature  *float64          `json:"temperature,omitempty"`
+		Streaming    bool              `json:"streaming"`
+	}{
+		Model: a.config.Model, Provider: a.config.Provider.Name(), Instructions: a.config.Instructions,
+		OutputSchema: a.config.OutputSchema, Tools: tools, Temperature: a.config.Temperature,
+		Streaming: a.config.Stream,
+	})
+	sum := sha256.Sum256(value)
+	return hex.EncodeToString(sum[:])
+}

@@ -1,0 +1,27 @@
+{
+  "name": "@tel-ai/sdk",
+  "version": "0.1.0-dev",
+  "description": "Typed TypeScript SDK powered by the tel Go engine",
+  "type": "module",
+  "files": ["dist", "bin"],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "peerDependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.6.7"
+  }
+}

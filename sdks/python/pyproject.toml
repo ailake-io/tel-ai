@@ -1,0 +1,14 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tel-ai"
+version = "0.1.0.dev0"
+description = "Typed agent SDK powered by the tel Go engine"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tel"]
+artifacts = ["src/tel/bin/*"]

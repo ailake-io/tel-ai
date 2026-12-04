@@ -1,0 +1,81 @@
+# Protocolo local dos SDKs
+
+`tel run --stdio` conecta SDKs Python/TypeScript ao Engine Go usando JSON-lines em stdin/stdout. Cada linha é um documento JSON completo. Logs e erros do CLI vão para stderr; stdout fica reservado ao protocolo.
+
+## Início da execução
+
+O SDK escreve uma linha com estes campos:
+
+```json
+{
+  "model": "modelo-id",
+  "instructions": "Instruções explícitas do agente",
+  "input": "Pergunta do usuário",
+  "thread_id": "cliente-123",
+  "resume_run_id": "0123456789abcdef0123456789abcdef",
+  "max_steps": 5,
+  "max_output_tokens": 1024,
+  "timeout_millis": 60000,
+  "max_parallel_tools": 8,
+  "max_delegation_depth": 2,
+  "max_retries": 2,
+  "retry_initial_millis": 100,
+  "retry_max_millis": 2000,
+  "stream": false,
+  "history": [
+    {"role": "user", "content": "Oi"},
+    {"role": "assistant", "content": "Olá!"}
+  ],
+  "provider": {
+    "type": "openai-compatible",
+    "name": "ollama",
+    "base_url": "http://localhost:11434/v1",
+    "capabilities": {
+      "streaming": true,
+      "tool_calling": true,
+      "structured_output": true
+    }
+  },
+  "tools": [
+    {"name": "research", "description": "Pesquisa especializada", "input_schema": {}, "delegates": true}
+  ]
+}
+```
+
+O schema de saída e cada ferramenta são serializados como JSON Schema. A chave da API é indicada pelo nome da variável de ambiente (`api_key_env`), nunca pelo seu valor.
+
+`history` é opcional e contém somente mensagens concluídas. A memória de threads dos SDKs acrescenta a nova troca depois de uma execução bem-sucedida. `max_delegation_depth` limita a profundidade total de subagentes. `max_retries` conta tentativas adicionais e só deve ser usado com limites explícitos; o Engine aceita no máximo nove. Retry de streaming ocorre somente antes do primeiro fragmento de texto. `resume_run_id` retoma um checkpoint existente; o Engine usa o input e histórico persistidos e rejeita mudanças de modelo, provider, instruções ou schemas/ferramentas. O `thread_id` associa checkpoints criados por `thread.run()` à thread correspondente.
+
+## Chamadas de ferramenta
+
+O Engine envia uma linha para cada chamada:
+
+```json
+{"type":"tool.call","call_id":"tool-1","tool":"lookup","arguments":{"query":"status"},"delegation_depth":0,"max_delegation_depth":2,"remaining_steps":5,"remaining_output_tokens":1024}
+```
+
+O SDK valida os argumentos e executa a função registrada no processo da aplicação. Ele responde com:
+
+```json
+{"type":"tool.result","call_id":"tool-1","output":{"status":"ok"}}
+```
+
+ou, em caso de erro da ferramenta:
+
+```json
+{"type":"tool.result","call_id":"tool-1","error":"mensagem do erro"}
+```
+
+Chamadas independentes podem chegar antes das respostas anteriores; SDKs devem atendê-las concorrentemente e correlacionar pela propriedade `call_id`. Ferramentas marcadas com `delegates` são serializadas pelo Engine para manter o orçamento compartilhado correto. O SDK executa o subagente com profundidade, passos e tokens restantes e retorna esses valores em `tool.result` (`delegated`, `steps`, `usage`) para contabilização pelo agente pai. Quando `stream` é verdadeiro, o provider envia eventos `text.delta` durante a geração.
+
+## Conclusão
+
+O Engine envia eventos (`run.started`, `run.resumed`, `step.started`, `tool.started`, `tool.completed` e `run.completed`) e uma linha final `result` com `run_id`, saída, passos e uso. Em caso de falha, envia `run.failed` e encerra com código de saída diferente de zero. O ID vem em `run.started` e é preservado em `AgentRunError` nos SDKs quando uma execução interrompida pode ser retomada.
+
+## Retomada
+
+O Engine grava checkpoints em `.tel/runs/checkpoints` (ou sob `TEL_TRACE_DIR`), com arquivos privados e substituição atômica. A retomada reutiliza resultados salvos de tools concluídas e executa as chamadas ainda pendentes. Se o processo cair durante uma tool, essa chamada pode ser repetida; tools com efeitos externos devem aceitar idempotência quando possível. O checkpoint persiste mensagens e resultados de tools para a recuperação local, então proteja a pasta como dado sensível.
+
+## MCP, Skills e recuperação
+
+MCP e retrievers são adaptados no processo do SDK para o formato de ferramentas do protocolo: o Engine não abre transportes MCP nem guarda credenciais de servidores. O app cliente mantém sessão/autorização e pode expor tools, resources e prompts MCP. Skills seguem o formato `SKILL.md`; o catálogo inicial contém apenas nome e descrição, e as instruções/referências são carregadas quando `activate_skill` é chamada. Os arquivos são limitados ao diretório da skill e scripts não são executados automaticamente.
