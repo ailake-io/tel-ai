@@ -1,0 +1,46 @@
+# Definições de agente em YAML e JSON
+
+O CLI pode carregar agentes sem tools executáveis de arquivos YAML ou JSON:
+
+```sh
+go run ./core/cmd/tel run --config examples/agents/assistant.yaml --input "Explique o que é um trace."
+```
+
+O exemplo usa Ollama em `http://localhost:11434/v1` e o modelo `qwen2.5:3b`. O servidor e o modelo precisam estar disponíveis. A resposta vai para stdout; o `run_id` vai para stderr e pode ser usado com `tel trace <run_id>`.
+
+O input também pode vir de stdin:
+
+```sh
+printf '%s\n' 'Resuma este texto.' | go run ./core/cmd/tel run --config examples/agents/assistant.yaml
+```
+
+Os arquivos [`assistant.yaml`](../examples/agents/assistant.yaml) e [`assistant.json`](../examples/agents/assistant.json) mostram formatos equivalentes. Ambos são validados com o mesmo schema versionado; chaves desconhecidas, documentos YAML múltiplos, versões não suportadas e arquivos maiores que 1 MiB são rejeitados. JSON é aceito pelo parser YAML porque é um subconjunto desse formato.
+
+## Campos
+
+| Campo | Obrigatório | Descrição |
+|---|---:|---|
+| `version` | sim | Versão do formato; atualmente `1`. |
+| `model` | sim | Identificador do modelo no provider. |
+| `instructions` | sim | Instruções do agente. |
+| `provider.type` | sim | `openai-compatible`, `openrouter`, `anthropic`, `cohere`, `mistral`, `xai`, `deepseek`, `gemini`, `bedrock`, `vertex` ou `azure-openai`. |
+| `provider.base_url` | depende | Endpoint compatível, ou endpoint customizado suportado pelo adapter. |
+| `provider.api_key_env` | depende | Nome da variável de ambiente que contém a credencial. A chave não é gravada no arquivo. |
+| `provider.capabilities` | não | Capacidades do endpoint OpenAI-compatible: `streaming`, `tool_calling`, `structured_output` e `vision`. |
+| `provider.region`, `project`, `location`, `api_version` | depende | Parâmetros dos adapters Bedrock, Vertex e Azure OpenAI. |
+| `max_steps` | não | Limite de passos; padrão `5`. |
+| `max_output_tokens` | não | Limite de tokens de saída; padrão `1024`. |
+| `timeout_millis` | não | Timeout; padrão `60000`. |
+| `max_parallel_tools` | não | Limite de concorrência de tools; padrão `8`. |
+| `max_retries`, `retry_initial_millis`, `retry_max_millis` | não | Retry limitado de falhas transitórias; até `9` retries. |
+| `stream` | não | Habilita streaming quando o adapter declara suporte. |
+| `temperature` | não | Temperatura entre `0` e `2`. |
+| `output_schema` | não | JSON Schema para saída estruturada. |
+
+Credenciais ficam no ambiente do processo. Por exemplo, um arquivo com `provider.api_key_env: OPENROUTER_API_KEY` requer que `OPENROUTER_API_KEY` esteja exportada antes de iniciar `tel`.
+
+## Tools e SDKs
+
+O comando `tel run --config` executa agentes sem tools. Um arquivo pode declarar propriedades do agente, mas não define código executável de tool. Para tools, mantenha as implementações no aplicativo e configure `Agent` diretamente pelos SDKs Python/TypeScript ou pela API Go. Assim, o arquivo não consegue executar comandos ou código arbitrário no host.
+
+Os arquivos de configuração não substituem os datasets de `tel eval`. Consulte o [guia de funcionalidades](funcionalidades.md) para agentes com tools, memória, workflows e integrações.

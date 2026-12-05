@@ -22,10 +22,10 @@ func (e *HTTPStatusError) Error() string {
 func (e *HTTPStatusError) Retryable() bool { return e.StatusCode == 429 || e.StatusCode >= 500 }
 
 type Capabilities struct {
-	Streaming        bool `json:"streaming"`
-	ToolCalling      bool `json:"tool_calling"`
-	StructuredOutput bool `json:"structured_output"`
-	Vision           bool `json:"vision"`
+	Streaming        bool `json:"streaming" yaml:"streaming"`
+	ToolCalling      bool `json:"tool_calling" yaml:"tool_calling"`
+	StructuredOutput bool `json:"structured_output" yaml:"structured_output"`
+	Vision           bool `json:"vision" yaml:"vision"`
 }
 
 type Message struct {

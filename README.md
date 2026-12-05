@@ -62,6 +62,8 @@ asyncio.run(main())
 
 Esse snippet pressupõe Ollama ativo com `qwen2.5:3b`, o SDK Python instalado e o Engine compilado e disponível em `TEL_BIN` ou no `PATH`. Os comandos prontos para rodá-lo e exemplos equivalentes em TypeScript e Go estão em [`examples/`](examples/README.md). TypeScript usa `new Agent({...})`, `tool({...})` e schemas Zod; Go usa o pacote `github.com/tel-ai/tel/core` diretamente.
 
+Também é possível executar agentes sem tools a partir de [arquivos YAML ou JSON](docs/agent-config.md): `tel run --config examples/agents/assistant.yaml --input "Olá"`. As implementações de tools continuam no código da aplicação.
+
 ## Desenvolvimento local
 
 ```sh

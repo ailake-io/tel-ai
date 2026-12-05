@@ -24,7 +24,7 @@ O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas não é o tran
 
 | Componente | Uso atual |
 |---|---|
-| CLI/Engine | `tel version`, `tel run`, `tel trace`, `tel replay`, `tel eval` e `tel workflow` |
+| CLI/Engine | `tel version`, `tel run` (JSON-lines ou agente YAML/JSON), `tel trace`, `tel replay`, `tel eval` e `tel workflow` |
 | Python | Pacote `tel-ai`, import `tel`; Engine local via `tel run --stdio` |
 | TypeScript/JavaScript | Pacote `@tel-ai/sdk`; Engine local via `tel run --stdio` |
 | Go | Módulo `github.com/tel-ai/tel`, API pública em `github.com/tel-ai/tel/core` |

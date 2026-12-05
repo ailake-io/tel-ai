@@ -1,0 +1,11 @@
+version: 1
+name: assistant
+model: qwen2.5:3b
+instructions: Answer clearly and briefly in the user's language.
+provider:
+  type: openai-compatible
+  name: ollama
+  base_url: http://localhost:11434/v1
+max_steps: 5
+max_output_tokens: 512
+timeout_millis: 60000

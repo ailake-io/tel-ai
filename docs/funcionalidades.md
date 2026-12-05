@@ -12,6 +12,8 @@ Um `Agent` recebe modelo, instruções, provider e ferramentas. Python usa `@too
 
 Exemplos: [`agent_basico.py`](../examples/python/agent_basico.py), [`agent-basico.mjs`](../examples/typescript/agent-basico.mjs) e [`local_agent`](../examples/go/local_agent/main.go). Threads, RAG em memória, subagentes e Skills aparecem juntos em [`agent_integracoes.py`](../examples/python/agent_integracoes.py) e [`agent-integracoes.mjs`](../examples/typescript/agent-integracoes.mjs).
 
+Para executar um agente sem tools a partir de um arquivo YAML/JSON, use `tel run --config caminho/agent.yaml --input "..."`. A lista de campos, validação e exemplos estão no [guia de configuração declarativa](agent-config.md). Tools executáveis continuam definidas no código da aplicação.
+
 `max_steps`, `max_output_tokens`, `timeout` e `max_parallel_tools` limitam uma execução. Defina esses valores conforme o custo e o tempo máximo aceitáveis para cada tarefa. As chamadas de tools devem validar entradas e tratar efeitos externos como operações reais da aplicação.
 
 ## Providers

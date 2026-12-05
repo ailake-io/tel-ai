@@ -2,6 +2,8 @@
 
 Os exemplos usam Ollama local com `qwen2.5:3b` por padrão e não precisam de chave externa. Os exemplos de agente aceitam outro endpoint OpenAI-compatible por `TEL_BASE_URL`, `TEL_MODEL`, `TEL_PROVIDER` e, se houver credencial, `TEL_API_KEY_ENV` (o processo deve ter a variável indicada exportada). Por exemplo, para OpenRouter use `TEL_BASE_URL=https://openrouter.ai/api/v1`, `TEL_PROVIDER=openrouter`, `TEL_MODEL=<id-do-modelo>` e `TEL_API_KEY_ENV=OPENROUTER_API_KEY`.
 
+Para um agente sem tools definido por arquivo, use [`agents/assistant.yaml`](agents/assistant.yaml) ou [`agents/assistant.json`](agents/assistant.json); veja [o guia de configuração](../docs/agent-config.md).
+
 ## Preparar o workspace
 
 Na raiz do repositório:
