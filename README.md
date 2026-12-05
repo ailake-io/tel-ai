@@ -18,7 +18,9 @@ Os traces são gravados por padrão em `.tel/runs` (ou no diretório definido po
 
 O runner local `tel eval` executa datasets JSON de casos sem ferramentas e compara respostas por igualdade exata, trecho contido ou JSON estrutural; consulte [a especificação do dataset](docs/evals.md).
 
-Os recursos opcionais de threads com memória local, subagentes com limites, MCP, Agent Skills e retrievers/RAG estão descritos em [integrações](docs/integrations.md). Eles não são necessários para um agente simples e não adicionam dependências obrigatórias ao caminho básico.
+Os recursos opcionais de threads com memória local, subagentes com limites, MCP, Agent Skills e retrievers/RAG estão descritos no [guia de funcionalidades](docs/funcionalidades.md) e em [integrações](docs/integrations.md). Exemplos executáveis para Python, TypeScript, Go, workflows e evals ficam em [`examples/`](examples/README.md). Esses recursos não são necessários para um agente simples e não adicionam dependências obrigatórias ao caminho básico.
+
+O guia de funcionalidades apresenta as APIs, pré-requisitos e caminhos de uso de agentes, tools, providers, streaming, saída estruturada, traces/replay, evals, memória, checkpoints, subagentes, workflows PostgreSQL, MCP, Skills, RAG, retries e OTLP.
 
 ## Estrutura
 

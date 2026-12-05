@@ -1,0 +1,9 @@
+{
+  "name": "tel-ai-examples",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@tel-ai/sdk": "file:../../sdks/typescript",
+    "zod": "^4.6.7"
+  }
+}
