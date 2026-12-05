@@ -9,19 +9,29 @@ O aplicativo cria e autentica o cliente MCP usando o SDK/transporte escolhido. O
 Python:
 
 ```python
-from tel import Agent, tools_from_mcp
+from tel import Agent, Provider, tools_from_mcp
 
 mcp_tools = await tools_from_mcp(mcp_session)
-agent = Agent(model="claude-sonnet", instructions="Use as ferramentas disponíveis.", tools=mcp_tools)
+agent = Agent(
+    model="qwen2.5:3b",
+    instructions="Use as ferramentas disponíveis.",
+    tools=mcp_tools,
+    provider=Provider.openai_compatible("http://localhost:11434/v1", name="ollama"),
+)
 ```
 
 TypeScript:
 
 ```typescript
-import { Agent, toolsFromMCP } from '@tel-ai/sdk';
+import { Agent, Provider, toolsFromMCP } from '@tel-ai/sdk';
 
 const tools = await toolsFromMCP(mcpClient);
-const agent = new Agent({ model: 'claude-sonnet', instructions: 'Use the available tools.', tools });
+const agent = new Agent({
+  model: 'qwen2.5:3b',
+  instructions: 'Use the available tools.',
+  tools,
+  provider: Provider.openAICompatible({ baseURL: 'http://localhost:11434/v1', name: 'ollama' }),
+});
 ```
 
 Go usa `tel.ToolsFromMCP(ctx, client)`. O adaptador de Go depende da interface `MCPClient`, que a aplicação pode implementar usando o SDK MCP escolhido.
@@ -37,17 +47,27 @@ Os SDKs descobrem subpastas com `SKILL.md`, leem apenas `name` e `description` n
 Python:
 
 ```python
-from tel import Agent, load_skills
+from tel import Agent, Provider, load_skills
 
-agent = Agent(model="local-model", instructions="Ajude com os documentos.", skills=load_skills(".agents/skills"))
+agent = Agent(
+    model="qwen2.5:3b",
+    instructions="Ajude com os documentos.",
+    skills=load_skills(".agents/skills"),
+    provider=Provider.openai_compatible("http://localhost:11434/v1", name="ollama"),
+)
 ```
 
 TypeScript:
 
 ```typescript
-import { Agent, loadSkills } from '@tel-ai/sdk';
+import { Agent, Provider, loadSkills } from '@tel-ai/sdk';
 
-const agent = new Agent({ model: 'local-model', instructions: 'Help with documents.', skills: loadSkills('.agents/skills') });
+const agent = new Agent({
+  model: 'qwen2.5:3b',
+  instructions: 'Help with documents.',
+  skills: loadSkills('.agents/skills'),
+  provider: Provider.openAICompatible({ baseURL: 'http://localhost:11434/v1', name: 'ollama' }),
+});
 ```
 
 Go usa `tel.LoadSkills(".agents/skills")` e passa o resultado em `AgentConfig.Skills`.
