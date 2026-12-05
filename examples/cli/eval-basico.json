@@ -1,0 +1,24 @@
+{
+  "model": "qwen2.5:3b",
+  "instructions": "Responda apenas com o nome da capital pedido.",
+  "provider": {
+    "type": "openai-compatible",
+    "name": "ollama",
+    "base_url": "http://localhost:11434/v1",
+    "capabilities": {
+      "streaming": true,
+      "tool_calling": true,
+      "structured_output": true
+    }
+  },
+  "max_steps": 2,
+  "max_output_tokens": 32,
+  "cases": [
+    {
+      "id": "capital-da-franca",
+      "input": "Qual é a capital da França?",
+      "expected": "Paris",
+      "match": "contains"
+    }
+  ]
+}

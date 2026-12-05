@@ -1,0 +1,120 @@
+# Guia de funcionalidades
+
+Este guia explica o que cada parte do tel-ai faz, como começar a usá-la e onde encontrar exemplos. Os exemplos executáveis estão em [`examples/`](../examples/README.md). O Engine é Go; os SDKs Python e TypeScript executam o Engine localmente via JSON-lines, enquanto ferramentas e etapas de workflows rodam no processo da aplicação.
+
+## Preparar e executar um exemplo
+
+Compile o Engine, instale o SDK que usará e configure um endpoint de modelo. Os comandos completos e os exemplos básicos estão em [`examples/README.md`](../examples/README.md). Por padrão, os exemplos usam Ollama em `http://localhost:11434/v1` com o modelo `qwen2.5:3b`. Para mudar o endpoint, exporte `TEL_BASE_URL` e `TEL_MODEL`.
+
+## Agentes, ferramentas e limites
+
+Um `Agent` recebe modelo, instruções, provider e ferramentas. Python usa `@tool` com anotações de tipos; TypeScript usa `tool()` e schemas Zod; Go declara `tel.Tool` com schema JSON e uma função `Execute`. O Engine valida as chamadas e executa tools independentes em paralelo.
+
+Exemplos: [`agent_basico.py`](../examples/python/agent_basico.py), [`agent-basico.mjs`](../examples/typescript/agent-basico.mjs) e [`local_agent`](../examples/go/local_agent/main.go). Threads, RAG em memória, subagentes e Skills aparecem juntos em [`agent_integracoes.py`](../examples/python/agent_integracoes.py) e [`agent-integracoes.mjs`](../examples/typescript/agent-integracoes.mjs).
+
+`max_steps`, `max_output_tokens`, `timeout` e `max_parallel_tools` limitam uma execução. Defina esses valores conforme o custo e o tempo máximo aceitáveis para cada tarefa. As chamadas de tools devem validar entradas e tratar efeitos externos como operações reais da aplicação.
+
+## Providers
+
+`Provider.openai_compatible(...)` (Python), `Provider.openAICompatible(...)` (TypeScript) ou um provider que implemente `providers.Provider` (Go) conectam a Ollama, vLLM, llama.cpp e endpoints compatíveis. Há helpers específicos para OpenAI, OpenRouter, Anthropic, Cohere, Mistral, xAI, DeepSeek, Gemini, Bedrock, Vertex e Azure OpenAI.
+
+Credenciais são lidas do ambiente, não de arquivos `.env` automaticamente. Os nomes padrão e diferenças de autenticação estão em [`integrations.md`](integrations.md). Os adapters com APIs próprias têm testes de protocolo; valide cada provider hospedado com sua conta, região e modelo antes de produção.
+
+## Streaming e saída estruturada
+
+Ative `stream=True` (Python), `stream: true` (TypeScript) ou `AgentConfig.Stream` (Go) para receber eventos `text.delta` durante a geração. Passe `on_event`/`onEvent` nos SDKs ou um callback em `Run` no Go.
+
+Para saída estruturada, passe um modelo Pydantic em `output_schema` no Python, um schema Zod em `outputSchema` no TypeScript ou um JSON Schema em `AgentConfig.OutputSchema` no Go. O provider/modelo precisa oferecer esse recurso. Os exemplos [`saida_estruturada.py`](../examples/python/saida_estruturada.py) e [`saida-estruturada.mjs`](../examples/typescript/saida-estruturada.mjs) demonstram a validação por schema; os exemplos básicos se concentram em tools e streaming.
+
+## Traces, replay e OpenTelemetry
+
+O Engine grava traces locais em `.tel/runs` por padrão. Eles ajudam a inspecionar entradas, chamadas de tools, resultados e falhas. `TEL_TRACE_DIR` muda o diretório. Use:
+
+```sh
+TEL_TRACE_DIR=.tel/runs go run ./core/cmd/tel trace <run_id>
+TEL_TRACE_DIR=.tel/runs go run ./core/cmd/tel replay <run_id>
+```
+
+`trace` exibe o snapshot; `replay` emite os eventos já gravados e não chama o provider novamente. Os traces locais contêm prompts, entradas e resultados de tools, portanto proteja-os como dados da aplicação.
+
+Para exportar também spans OTLP/HTTP, configure `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` ou `OTEL_EXPORTER_OTLP_ENDPOINT` e, quando necessário, `OTEL_EXPORTER_OTLP_HEADERS`. O exportador não inclui conteúdo de prompt, argumentos ou resultados de tools. A API Go permite compor persistência local e exportação remota via `MultiTraceStore`. Configuração completa: [`integrations.md`, seção OpenTelemetry](integrations.md#opentelemetry).
+
+Exemplo de execução do CLI com exportação:
+
+```sh
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces \
+  go run ./core/cmd/tel eval examples/cli/eval-basico.json
+```
+
+O collector precisa aceitar OTLP/HTTP no endpoint indicado.
+
+## Evals e judge
+
+`tel eval <dataset.json>` executa casos e compara saídas por igualdade exata, trecho, JSON estrutural ou judge. Ferramentas declaradas no dataset usam respostas fixture, sem executar integrações externas. O judge faz uma segunda chamada de modelo e pode variar.
+
+Execute [`eval-basico.json`](../examples/cli/eval-basico.json) com Ollama. O formato, as opções de comparação, tools fixture e configuração do judge estão em [`evals.md`](evals.md).
+
+## Threads e memória
+
+`agent.thread(id)` (Python/TypeScript) ou `RunInThread` no Go guarda o histórico de turnos concluídos. O store padrão dos SDKs grava arquivos locais em `.tel/memory`; passe um `FileMemoryStore` próprio para mudar o local. No Go, implemente `ConversationStore` para usar outro backend.
+
+Threads mantêm contexto entre chamadas. Use IDs estáveis por conversa e limite o histórico para controlar tokens e retenção. Workflows duráveis e memória de conversa são recursos diferentes: workflows persistem etapas de trabalho; threads persistem turnos de conversa.
+
+## Checkpoints e retomada
+
+Checkpoints guardam o estado necessário para continuar uma execução interrompida e reutilizar resultados de tools já concluídas. Os SDKs os gravam em `.tel/runs/checkpoints`; Go aceita `FileCheckpointStore` ou o `PostgresStore`. Retome com `agent.resume(run_id)` ou `thread.resume(run_id, input)` depois de um `AgentRunError`.
+
+Uma tool que estava em execução no momento da falha pode ser repetida. Faça handlers que causam efeitos externos idempotentes. O ciclo de recuperação está detalhado em [`integrations.md`, retomada de execução](integrations.md#retomada-de-execução).
+
+No Go, configure um `CheckpointStore` ao criar o agente e retome com o ID da falha:
+
+```go
+checkpoints, _ := tel.NewFileCheckpointStore(".tel/runs/checkpoints")
+agent, _ := tel.NewAgent(tel.AgentConfig{ /* ... */ CheckpointStore: checkpoints })
+result, err := agent.Run(ctx, input, nil)
+if err != nil && result.RunID != "" {
+    result, err = agent.Resume(ctx, result.RunID, nil)
+}
+```
+
+Em Python/TypeScript, capture `AgentRunError` e passe seu `run_id`/`runId` para `thread.resume(run_id, input)`; os SDKs já configuram o armazenamento local padrão.
+
+## Delegação e subagentes
+
+Use `subagent_tool`/`subagentTool` ou `tel.SubagentTool` para expor um segundo agente como tool. Configure `max_delegation_depth`/`maxDelegationDepth` maior que zero no agente pai. Os orçamentos restantes de passos e tokens são encaminhados ao filho; mantenha a profundidade pequena para limitar custo e ciclos.
+
+## Workflows duráveis distribuídos
+
+Workflows versionados usam uma fila PostgreSQL, leases e commits por etapa. Defina `TEL_DATABASE_URL`, chame `EnsureSchema` em Go (os SDKs usam o CLI para preparar o armazenamento), enfileire um par nome/versão e execute workers que registram essa mesma definição. As etapas são at-least-once: uma falha pode repetir a etapa ativa.
+
+Há exemplos executáveis em [`workflow_postgres.py`](../examples/python/workflow_postgres.py) e [`workflow-postgres.mjs`](../examples/typescript/workflow-postgres.mjs). Comece com PostgreSQL de desenvolvimento e handlers idempotentes. Cancelamento, retry, heartbeat e versionamento estão em [`integrations.md`, workflows duráveis](integrations.md#workflows-duráveis).
+
+## MCP
+
+O tel-ai adapta tools de um cliente/sessão MCP já criado pelo aplicativo. O cliente mantém transporte, autenticação, autorização e ciclo de vida da sessão. Use `tools_from_mcp(session)`/`toolsFromMCP(client)`; resources e prompts são lidos explicitamente por `read_mcp_resource`/`readMCPResource` e `get_mcp_prompt`/`getMCPprompt`. Em Go, implemente a interface `MCPClient` ou use seu adapter.
+
+O projeto não abre automaticamente um servidor MCP. A aplicação deve criar a sessão usando um SDK MCP e repassá-la ao adapter. Exemplos de conexão e contrato: [`integrations.md`, MCP](integrations.md#model-context-protocol-mcp).
+
+O exemplo [`mcp_adapter`](../examples/go/mcp_adapter/main.go) implementa uma sessão em memória para demonstrar `ToolsFromMCP` sem dependência externa. Troque essa implementação pela sua sessão MCP conectada para encaminhar chamadas ao servidor real.
+
+## Agent Skills
+
+Coloque cada skill em uma subpasta com `SKILL.md`. `load_skills(...)`/`loadSkills(...)` ou `tel.LoadSkills(...)` descobre o nome e a descrição; o agente recebe `activate_skill` e só carrega instruções completas quando necessário. Recursos de apoio podem ser lidos relativamente à pasta da skill e não podem escapar dela. Scripts da skill não são executados automaticamente.
+
+Use [`examples/skills/resumo`](../examples/skills/resumo) como modelo. Para ativar: passe `skills=load_skills("examples/skills")` ao agente Python ou `skills: loadSkills("examples/skills")` ao agente TypeScript. Veja o exemplo integrado de [`Python`](../examples/python/agent_integracoes.py) ou [`TypeScript`](../examples/typescript/agent-integracoes.mjs).
+
+## RAG e retrievers
+
+`retriever_tool`/`retrieverTool` ou `tel.RetrieverTool` transforma uma função de busca em tool do agente e limita o número de resultados com `top_k`/`topK`. O tel-ai define a interface; escolha e configure o vector store ou serviço de busca na aplicação. Os documentos recuperados são enviados ao modelo como resultado da tool, então controle relevância, tamanho e dados sensíveis.
+
+## Retry de provider
+
+Configure `max_retries`/`maxRetries` e backoff inicial/máximo. Go também permite configurar `providers.RetryPolicy`. O Engine tenta novamente falhas transitórias; retries são limitados e não substituem idempotência para tools. Use valores baixos para limitar latência.
+
+## CLI e protocolo
+
+O CLI contém `run`, `trace`, `replay`, `eval`, `workflow` e `version`. SDKs usam `tel run --stdio` em JSON-lines para executar agentes, e `tel workflow` para operações da fila. Para integrar outro cliente, consulte o [contrato JSON-lines](stdio-protocol.md). Para builds locais do binário, consulte o [`README`](../README.md#desenvolvimento-local).
+
+## Benchmarks
+
+Os benchmarks de referência e a carga de workflows PostgreSQL têm comandos próprios em [`benchmarking.md`](benchmarking.md). Referências Python/TypeScript medem loops mínimos; não representam implementações equivalentes completas do Engine.
