@@ -112,6 +112,39 @@ func TestAgentToolLoopAndPersistedTrace(t *testing.T) {
 	}
 }
 
+func TestAgentApprovalHandlerRunsBeforeProtectedTool(t *testing.T) {
+	provider := &scriptedProvider{
+		caps: providers.Capabilities{ToolCalling: true},
+		responses: []providers.Response{
+			{ToolCalls: []providers.ToolCall{{ID: "approval-call", Name: "delete", Arguments: json.RawMessage(`{"path":"draft.md"}`)}}, Usage: providers.Usage{OutputTokens: 1}},
+			{Text: "done", Usage: providers.Usage{OutputTokens: 1}},
+		},
+	}
+	executed := false
+	approvedInput := ""
+	agent, err := NewAgent(AgentConfig{
+		Model: "test", Provider: provider, Instructions: "Use the tool.", MaxSteps: 3, MaxOutputTokens: 20, Timeout: time.Second,
+		ApproveTool: func(_ context.Context, tool Tool, input json.RawMessage) (bool, error) {
+			if tool.Name != "delete" {
+				t.Fatalf("approval handler got tool %q", tool.Name)
+			}
+			approvedInput = string(input)
+			return true, nil
+		},
+		Tools: []Tool{{Name: "delete", RequiresApproval: true, InputSchema: json.RawMessage(`{"type":"object"}`), Execute: func(context.Context, json.RawMessage) (json.RawMessage, error) {
+			executed = true
+			return json.RawMessage(`{"deleted":true}`), nil
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := agent.Run(context.Background(), "delete the draft", nil)
+	if err != nil || result.Output != "done" || !executed || approvedInput != `{"path":"draft.md"}` {
+		t.Fatalf("result=%+v executed=%v approvalInput=%s err=%v", result, executed, approvedInput, err)
+	}
+}
+
 func TestAgentStopsAtStepBudgetAndPersistsFailure(t *testing.T) {
 	provider := &scriptedProvider{
 		caps: providers.Capabilities{ToolCalling: true},

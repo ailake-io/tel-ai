@@ -55,3 +55,16 @@ func TestAnthropicProviderDeclaresStructuredOutput(t *testing.T) {
 		t.Fatal("Anthropic adapter should implement streaming")
 	}
 }
+
+func TestConfiguredProviderBuildsFallbackChain(t *testing.T) {
+	provider, err := configuredProvider(stdioProviderConfig{
+		Type: "openai-compatible", Name: "primary", BaseURL: "http://primary/v1",
+		Fallbacks: []stdioProviderConfig{{Type: "openai-compatible", Name: "backup", BaseURL: "http://backup/v1", Model: "backup-model"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider.Name() != "primary -> backup[backup-model]" {
+		t.Fatalf("provider chain name = %q", provider.Name())
+	}
+}

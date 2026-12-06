@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 const version = "0.1.0-dev"
@@ -15,7 +16,7 @@ func main() {
 
 	switch os.Args[1] {
 	case "run":
-		if err := runStdio(); err != nil {
+		if err := runCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "tel:", err)
 			os.Exit(1)
 		}
@@ -50,12 +51,41 @@ func main() {
 	}
 }
 
+func runCommand(args []string) error {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		fmt.Println("Uso: tel run --config <agent.yaml|agent.json> [--input <texto>]")
+		fmt.Println("Sem --input, lê o texto de stdin. Sem --config (ou com --stdio), usa o protocolo JSON-lines dos SDKs.")
+		return nil
+	}
+	if hasConfigFlag(args) {
+		return runConfiguredAgent(args)
+	}
+	if len(args) == 0 || len(args) == 1 && args[0] == "--stdio" {
+		return runStdio()
+	}
+	return fmt.Errorf("usage: tel run [--stdio | --config <agent.yaml|agent.json> [--input <text>]]")
+}
+
+func hasConfigFlag(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--config" || strings.HasPrefix(arg, "--config=") {
+			return true
+		}
+		if arg == "--input" {
+			i++
+		}
+	}
+	return false
+}
+
 func usage() {
 	fmt.Println("tel — Telemetry & Typed Execution Layer for AI")
 	fmt.Println("\nUso: tel <comando>")
 	fmt.Println("\nComandos disponíveis:")
 	fmt.Println("  version   Exibe a versão do CLI")
-	fmt.Println("  run       Executa um agente via protocolo local JSON-lines")
+	fmt.Println("  run       Executa um agente via JSON-lines ou arquivo YAML/JSON")
+	fmt.Println("            Uso: tel run --config <agent.yaml|agent.json> [--input <texto>]")
 	fmt.Println("  trace     Exibe um snapshot de execução: tel trace <run_id>")
 	fmt.Println("  replay    Reproduz eventos gravados sem chamar o provider: tel replay <run_id>")
 	fmt.Println("  eval      Executa casos locais e compara saídas: tel eval <dataset.json>")

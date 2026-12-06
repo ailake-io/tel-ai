@@ -12,9 +12,26 @@ import (
 )
 
 func main() {
+	model := os.Getenv("TEL_MODEL")
+	if model == "" {
+		model = "qwen2.5:3b"
+	}
+	baseURL := os.Getenv("TEL_BASE_URL")
+	if baseURL == "" {
+		baseURL = "http://localhost:11434/v1"
+	}
+	providerName := os.Getenv("TEL_PROVIDER")
+	if providerName == "" {
+		providerName = "ollama"
+	}
+	apiKey := ""
+	if apiKeyEnv := os.Getenv("TEL_API_KEY_ENV"); apiKeyEnv != "" {
+		apiKey = os.Getenv(apiKeyEnv)
+	}
 	provider, err := providers.NewOpenAICompatible(providers.CompatibleConfig{
-		Name:    "ollama",
-		BaseURL: "http://localhost:11434/v1",
+		Name:    providerName,
+		BaseURL: baseURL,
+		APIKey:  apiKey,
 		Capabilities: providers.Capabilities{
 			Streaming: true, ToolCalling: true, StructuredOutput: true,
 		},
@@ -24,13 +41,22 @@ func main() {
 	}
 
 	lookupSchema := json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}`)
+	traceDir := os.Getenv("TEL_TRACE_DIR")
+	if traceDir == "" {
+		traceDir = ".tel/runs"
+	}
+	traceStore, err := tel.NewFileTraceStore(traceDir)
+	if err != nil {
+		fatal(err)
+	}
 	agent, err := tel.NewAgent(tel.AgentConfig{
-		Model:           "llama3.1",
+		Model:           model,
 		Provider:        provider,
-		Instructions:    "Responda com precisão e use lookup quando precisar de dados locais.",
+		Instructions:    "Sempre use lookup antes de responder perguntas sobre tel-ai. Não invente fatos; resuma o resultado da ferramenta.",
 		MaxSteps:        4,
 		MaxOutputTokens: 512,
 		Timeout:         45 * time.Second,
+		TraceStore:      traceStore,
 		Tools: []tel.Tool{{
 			Name:        "lookup",
 			Description: "Busca uma informação no índice local.",
@@ -42,7 +68,7 @@ func main() {
 				if err := json.Unmarshal(args, &input); err != nil {
 					return nil, err
 				}
-				return json.Marshal(map[string]string{"query": input.Query, "result": "Consulte seu índice local aqui."})
+				return json.Marshal(map[string]string{"query": input.Query, "result": "tel-ai usa um Engine Go, SDKs Python e TypeScript, tools locais e traces."})
 			},
 		}},
 	})
@@ -50,7 +76,7 @@ func main() {
 		fatal(err)
 	}
 
-	result, err := agent.Run(context.Background(), "Resuma os documentos sobre tel-ai.", nil)
+	result, err := agent.Run(context.Background(), "Use lookup para buscar informações sobre tel-ai e resuma o resultado.", nil)
 	if err != nil {
 		fatal(err)
 	}

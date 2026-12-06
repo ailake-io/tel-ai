@@ -52,13 +52,25 @@ type stdioProviderConfig struct {
 	Project      string                 `json:"project,omitempty"`
 	Location     string                 `json:"location,omitempty"`
 	APIVersion   string                 `json:"api_version,omitempty"`
+	Model        string                 `json:"model,omitempty"`
+	Fallbacks    []stdioProviderConfig  `json:"fallbacks,omitempty"`
 }
 
 type stdioTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
-	Delegates   bool            `json:"delegates,omitempty"`
+	Name             string             `json:"name"`
+	Description      string             `json:"description"`
+	InputSchema      json.RawMessage    `json:"input_schema"`
+	SandboxModule    []byte             `json:"sandbox_module,omitempty"`
+	Sandbox          stdioSandboxConfig `json:"sandbox,omitempty"`
+	Delegates        bool               `json:"delegates,omitempty"`
+	RequiresApproval bool               `json:"requires_approval,omitempty"`
+}
+
+type stdioSandboxConfig struct {
+	TimeoutMillis  uint32 `json:"timeout_millis,omitempty"`
+	MemoryPages    uint32 `json:"memory_pages,omitempty"`
+	MaxInputBytes  uint32 `json:"max_input_bytes,omitempty"`
+	MaxOutputBytes uint32 `json:"max_output_bytes,omitempty"`
 }
 
 type stdioToolResult struct {
@@ -69,6 +81,7 @@ type stdioToolResult struct {
 	Delegated bool            `json:"delegated,omitempty"`
 	Steps     uint32          `json:"steps,omitempty"`
 	Usage     providers.Usage `json:"usage,omitempty"`
+	Approved  bool            `json:"approved,omitempty"`
 }
 
 type stdioSession struct {
@@ -87,7 +100,9 @@ type toolResponse struct {
 
 func runStdio() error {
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
+	// A 16 MiB WASM module expands to roughly 22 MiB when Base64 encoded in
+	// the SDK JSON-lines request.
+	scanner.Buffer(make([]byte, 4096), 32<<20)
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
 			return err
@@ -105,14 +120,7 @@ func runStdio() error {
 		scanner: scanner, encoder: json.NewEncoder(os.Stdout), pending: make(map[string]chan toolResponse),
 	}
 	go session.readToolResults()
-	apiKey := ""
-	if request.Provider.APIKeyEnv != "" {
-		apiKey = os.Getenv(request.Provider.APIKeyEnv)
-		if apiKey == "" {
-			return fmt.Errorf("provider credential environment variable %q is empty", request.Provider.APIKeyEnv)
-		}
-	}
-	provider, err := newProvider(request.Provider, apiKey)
+	provider, err := configuredProvider(request.Provider)
 	if err != nil {
 		return err
 	}
@@ -133,10 +141,19 @@ func runStdio() error {
 		name := spec.Name
 		tools[index] = tel.Tool{
 			Name: name, Description: spec.Description, InputSchema: spec.InputSchema,
-			Delegates: spec.Delegates, SerializedDelegation: spec.Delegates,
-			Execute: func(ctx context.Context, arguments json.RawMessage) (json.RawMessage, error) {
-				return session.invokeTool(ctx, name, arguments)
+			SandboxModule: spec.SandboxModule, SandboxConfig: tel.WASMSandboxConfig{
+				Timeout:        time.Duration(spec.Sandbox.TimeoutMillis) * time.Millisecond,
+				MemoryPages:    spec.Sandbox.MemoryPages,
+				MaxInputBytes:  spec.Sandbox.MaxInputBytes,
+				MaxOutputBytes: spec.Sandbox.MaxOutputBytes,
 			},
+			Delegates: spec.Delegates, SerializedDelegation: spec.Delegates,
+			RequiresApproval: spec.RequiresApproval,
+		}
+		if len(spec.SandboxModule) == 0 {
+			tools[index].Execute = func(ctx context.Context, arguments json.RawMessage) (json.RawMessage, error) {
+				return session.invokeTool(ctx, name, arguments, spec.RequiresApproval)
+			}
 		}
 	}
 	agent, err := tel.NewAgent(tel.AgentConfig{
@@ -150,6 +167,7 @@ func runStdio() error {
 			MaxBackoff:     time.Duration(request.RetryMaxMillis) * time.Millisecond,
 		},
 		Stream: request.Stream, TraceStore: traceStore, CheckpointStore: checkpointStore,
+		ApproveTool: func(context.Context, tel.Tool, json.RawMessage) (bool, error) { return true, nil },
 	})
 	if err != nil {
 		return err
@@ -247,7 +265,7 @@ func configuredCheckpointStore() (tel.CheckpointStore, *sql.DB, error) {
 	return store, db, nil
 }
 
-func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments json.RawMessage) (json.RawMessage, error) {
+func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments json.RawMessage, requiresApproval bool) (json.RawMessage, error) {
 	callID := fmt.Sprintf("tool-%d", atomic.AddUint64(&s.nextID, 1))
 	result := make(chan toolResponse, 1)
 	s.pendingMu.Lock()
@@ -255,6 +273,7 @@ func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments js
 	s.pendingMu.Unlock()
 	if err := s.send(map[string]any{
 		"type": "tool.call", "call_id": callID, "tool": name, "arguments": arguments,
+		"requires_approval":       requiresApproval,
 		"delegation_depth":        tel.DelegationDepth(ctx),
 		"max_delegation_depth":    func() uint32 { depth, _ := tel.DelegationLimit(ctx); return depth }(),
 		"remaining_steps":         func() uint32 { steps, _, _ := tel.RemainingAgentBudget(ctx); return steps }(),
@@ -278,6 +297,9 @@ func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments js
 		message := reply.message
 		if message.Type != "tool.result" || message.CallID != callID {
 			return nil, fmt.Errorf("expected result for tool call %q", callID)
+		}
+		if requiresApproval && !message.Approved && message.Error == "" {
+			return nil, fmt.Errorf("tool %q did not receive approval", name)
 		}
 		if message.Delegated {
 			if err := tel.AccountDelegatedUsage(ctx, message.Steps, message.Usage.InputTokens, message.Usage.OutputTokens); err != nil {

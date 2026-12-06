@@ -1,14 +1,16 @@
 # Avaliações locais
 
-`tel eval <dataset.json>` executa casos com ferramentas fixture determinísticas e compara a resposta com um valor esperado. Cada caso grava o trace normal em `.tel/runs` e recebe um `run_id` no relatório JSON.
+`tel eval <dataset.json>` executa cada caso contra o provider configurado e compara a resposta com um valor esperado. Casos sem `tools` não usam ferramentas; as tools declaradas no dataset recebem respostas fixture determinísticas e não executam ações externas. Cada caso grava o trace normal em `.tel/runs` e recebe um `run_id` no relatório JSON.
 
 ```json
 {
-  "model": "gemini-3.8-flash",
+  "model": "qwen2.5:3b",
   "instructions": "Responda com uma palavra.",
   "provider": {
-    "type": "gemini",
-    "api_key_env": "GEMINI_API_KEY"
+    "type": "openai-compatible",
+    "name": "ollama",
+    "base_url": "http://localhost:11434/v1",
+    "capabilities": {"streaming": true, "tool_calling": true, "structured_output": true}
   },
   "max_steps": 2,
   "max_output_tokens": 64,
@@ -21,7 +23,7 @@
 
 `match` aceita `exact` (padrão), `contains`, `json` (igualdade estrutural, sem depender da ordem das chaves) ou `judge`. O comando escreve um relatório com total, aprovações e falhas em stdout e retorna código diferente de zero se algum caso falhar. Credenciais são lidas da variável indicada em `api_key_env`.
 
-Ferramentas de eval recebem uma saída JSON fixa por chamada. O runner passa nome, descrição e schema ao modelo, executa a chamada com o `mock_output` e envia esse resultado ao próximo turno. Isso permite medir seleção de ferramentas e uso do resultado sem executar ações externas. O teste end-to-end roda no job Go do CI contra um servidor HTTP OpenAI-compatible local.
+Ferramentas de eval recebem uma saída JSON fixa por chamada. O runner passa nome, descrição e schema ao modelo, executa a chamada com o `mock_output` e envia esse resultado ao próximo turno. Isso permite medir seleção de ferramentas e uso do resultado sem executar ações externas. O teste end-to-end roda no job Go do CI contra um servidor HTTP OpenAI-compatible local. O provider do exemplo acima precisa estar acessível; troque-o pela configuração de sua conta se usar um provider hospedado.
 
 ```json
 {

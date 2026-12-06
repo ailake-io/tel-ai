@@ -4,7 +4,10 @@
   "description": "Typed TypeScript SDK powered by the tel Go engine",
   "license": "Apache-2.0",
   "type": "module",
-  "files": ["dist", "bin"],
+  "files": [
+    "dist",
+    "bin"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -22,6 +25,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
     "typescript": "^5.9.3",
     "zod": "^4.6.7"
   }

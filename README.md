@@ -16,9 +16,11 @@ O runtime Go já executa loops com ferramentas locais concorrentes, limites de p
 
 Os traces são gravados por padrão em `.tel/runs` (ou no diretório definido por `TEL_TRACE_DIR`) com permissão de arquivo `0600`. Eles guardam prompts, argumentos e resultados das ferramentas para depuração; não guardam credenciais. Não grave dados sensíveis sem considerar essa retenção local.
 
-O runner local `tel eval` executa datasets JSON de casos sem ferramentas e compara respostas por igualdade exata, trecho contido ou JSON estrutural; consulte [a especificação do dataset](docs/evals.md).
+O runner local `tel eval` executa datasets JSON e compara respostas por igualdade exata, trecho contido, JSON estrutural ou judge. Tools declaradas no dataset usam respostas fixture; nenhuma ação externa é executada por elas. Consulte [a especificação do dataset](docs/evals.md).
 
-Os recursos opcionais de threads com memória local, subagentes com limites, MCP, Agent Skills e retrievers/RAG estão descritos em [integrações](docs/integrations.md). Eles não são necessários para um agente simples e não adicionam dependências obrigatórias ao caminho básico.
+Threads com memória local, subagentes com limites, fallback de providers, aprovação de tools, conversa entre agentes em memória ou PostgreSQL, sandbox WASM, vector stores local e pgvector, MCP, Agent Skills e RAG estão descritos no [guia de funcionalidades](docs/funcionalidades.md), [integrações](docs/integrations.md), [guia de colaboração](docs/agent-collaboration.md) e [guia de vector store](docs/vector-store.md). Exemplos executáveis para Python, TypeScript, Go, workflows e evals ficam em [`examples/`](examples/README.md). Esses recursos não adicionam dependências obrigatórias ao caminho básico.
+
+O guia de funcionalidades apresenta as APIs, pré-requisitos e caminhos de uso de agentes, tools, sandbox WASM, vector stores local e pgvector, providers com fallback, aprovação de tools, conversa entre agentes, streaming, saída estruturada, traces/replay, evals, memória, checkpoints, subagentes, workflows PostgreSQL, MCP, Skills, RAG, retries e OTLP.
 
 ## Estrutura
 
@@ -37,6 +39,7 @@ sdks/typescript/        SDK `@tel-ai/sdk`
 Python:
 
 ```python
+import asyncio
 from tel import Agent, Provider, tool
 
 @tool
@@ -44,17 +47,22 @@ def lookup(city: str) -> dict:
     """Look up the weather for a city."""
     return {"city": city, "temperature_c": 22}
 
-agent = Agent(
-    model="llama3.1",
-    instructions="Answer briefly and use tools when useful.",
-    tools=[lookup],
-    provider=Provider.openai_compatible("http://localhost:11434/v1"),
-)
-result = await agent.run("Weather in São Paulo?")
-print(result.output)
+async def main():
+    agent = Agent(
+        model="qwen2.5:3b",
+        instructions="Answer briefly and use tools when useful.",
+        tools=[lookup],
+        provider=Provider.openai_compatible("http://localhost:11434/v1", name="ollama"),
+    )
+    result = await agent.run("Weather in São Paulo?")
+    print(result.output)
+
+asyncio.run(main())
 ```
 
-TypeScript usa `new Agent({...})`, `tool({...})` e um schema Zod; Go pode usar o pacote `github.com/tel-ai/tel/core` diretamente, implementando `providers.Provider`.
+Esse snippet pressupõe Ollama ativo com `qwen2.5:3b`, o SDK Python instalado e o Engine compilado e disponível em `TEL_BIN` ou no `PATH`. Os comandos prontos para rodá-lo e exemplos equivalentes em TypeScript e Go estão em [`examples/`](examples/README.md). TypeScript usa `new Agent({...})`, `tool({...})` e schemas Zod; Go usa o pacote `github.com/tel-ai/tel/core` diretamente.
+
+Também é possível executar agentes sem tools a partir de [arquivos YAML ou JSON](docs/agent-config.md): `tel run --config examples/agents/assistant.yaml --input "Olá"`. As implementações de tools continuam no código da aplicação.
 
 ## Desenvolvimento local
 
@@ -100,9 +108,9 @@ TEL_TEST_DATABASE_URL='postgres://tel:tel-test@localhost:5432/tel_test?sslmode=d
 
 Como referência local, 20.000 iterações no Intel i7-6820HQ produziram 6,19 µs/op no Engine Go, 1,14 µs/op na referência Python e 0,10 µs/op na referência TypeScript sem tools; com quatro tools paralelas, 34,94, 121,72 e 6,66 µs/op, respectivamente. O benchmark PostgreSQL concluiu 3.000 workflows a cerca de 243 workflows/s com oito workers. São medições indicativas deste host, não metas universais nem comparações feature-for-feature.
 
-## Próximos passos
+## Limites atuais e próximos passos
 
-O projeto open source inclui SDKs Python/TypeScript e API Go, workflows PostgreSQL compartilhados entre os SDKs, checkpoints, spans locais/OTLP por etapa/modelo/tool e evals com judge e tools fixture. Ollama foi validado localmente; providers hospedados têm testes de protocolo, mas contas reais ainda precisam de validação. Consulte [integrações](docs/integrations.md) e [evals](docs/evals.md). O CI testa builds limpos em Linux, macOS e Windows e publica artefatos de release por tag.
+O Engine Go, os SDKs Python/TypeScript, workflows e salas de conversa PostgreSQL, vector store local e pgvector, checkpoints, traces locais/OTLP, evals, sandbox WASM, fallback de providers, aprovação de tools e filtros de metadata estão implementados. A validação local cobre Ollama; adapters com protocolos próprios ainda precisam de validação com contas hospedadas e collector OTLP remoto. Também faltam publicação em registries Python/npm e soak tests prolongados em infraestrutura representativa. Consulte [sandbox WASM](docs/sandbox.md), [vector stores](docs/vector-store.md), [colaboração entre agentes](docs/agent-collaboration.md), [integrações](docs/integrations.md) e [evals](docs/evals.md).
 
 ## Compatibilidade de modelos
 
@@ -116,9 +124,9 @@ O desenho contempla providers hospedados, gateways agregadores e runtimes locais
 
 Alvos implementados: OpenAI Chat Completions, OpenRouter, Anthropic Messages, Cohere Chat v2, Mistral, xAI, DeepSeek, Google Gemini Interactions, AWS Bedrock Converse/ConverseStream, Vertex AI `generateContent`/`streamGenerateContent`, Azure OpenAI v1 Chat Completions e endpoints OpenAI-compatible. Bedrock usa a cadeia padrão AWS; Vertex usa Application Default Credentials; Azure usa `api-key`. Ainda faltam validação com credenciais hospedadas e suporte a recursos multimodais fora do contrato comum.
 
-Consulte [o blueprint](blueprint_t_cnico_e_arquitetural_tel_ai.md) para a arquitetura e os critérios completos do MVP.
+Consulte [a arquitetura e o estado atual](blueprint_t_cnico_e_arquitetural_tel_ai.md) para os componentes implementados, limitações e próximos passos.
 
-O MVP terá SDKs para [Python, TypeScript/JavaScript e Go](docs/sdk-language-strategy.md). Outras linguagens ficam para depois da estabilização dessas três.
+As APIs atualmente mantidas são [Python, TypeScript/JavaScript e Go](docs/sdk-language-strategy.md). Outras linguagens ficam fora do escopo atual.
 
 ## Licença
 
