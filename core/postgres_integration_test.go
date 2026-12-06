@@ -194,6 +194,39 @@ func TestPostgresConversationAndPgvectorAdapters(t *testing.T) {
 	}
 }
 
+func TestPostgresVectorStoreDimensionIndexes(t *testing.T) {
+	store := testPostgresStore(t)
+	ctx := context.Background()
+	for _, dimension := range []int{2001, 4001} {
+		t.Run(fmt.Sprintf("dimension_%d", dimension), func(t *testing.T) {
+			vectors, err := NewPostgresVectorStore(store.DB, fmt.Sprintf("tel_test_vectors_%d", dimension), dimension)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := vectors.EnsureSchema(ctx); err != nil {
+				t.Fatalf("create schema and dimension-aware HNSW index: %v", err)
+			}
+			query := make([]float64, dimension)
+			query[0] = 1
+			other := make([]float64, dimension)
+			other[1] = 1
+			if err := vectors.Upsert(ctx, []VectorRecord{
+				{ID: "closest", Text: "closest", Vector: query},
+				{ID: "other", Text: "other", Vector: other},
+			}); err != nil {
+				t.Fatalf("insert dimension-aware vectors: %v", err)
+			}
+			matches, err := vectors.SearchVector(ctx, query, 1)
+			if err != nil {
+				t.Fatalf("search using dimension-aware index path: %v", err)
+			}
+			if len(matches) != 1 || matches[0].Document.ID != "closest" {
+				t.Fatalf("dimension-aware search returned wrong result: %+v", matches)
+			}
+		})
+	}
+}
+
 func BenchmarkPostgresWorkflowClaimCommit(b *testing.B) {
 	store := testPostgresStore(b)
 	ctx := context.Background()

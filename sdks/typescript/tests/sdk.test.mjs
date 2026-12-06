@@ -94,6 +94,16 @@ test('PostgreSQL conversation and pgvector adapters use a supplied query client'
   assert.equal((await store.search([1, 0], 5, { kind: 'note' }))[0].id, 'doc');
   assert.ok(queries.some(({ text }) => text.includes('CREATE EXTENSION IF NOT EXISTS vector')));
   assert.ok(queries.some(({ text }) => text.includes('<=>') && text.includes('@>')));
+  assert.ok(queries.some(({ text }) => text.includes('USING hnsw (embedding vector_cosine_ops)')));
+  const half = new PostgresVectorStore(db, 2001);
+  await half.ensureSchema();
+  await half.search([1, ...Array(2000).fill(0)]);
+  assert.ok(queries.some(({ text }) => text.includes('embedding::halfvec(2001)')));
+  const binary = new PostgresVectorStore(db, 4001);
+  await binary.ensureSchema();
+  await binary.search([1, ...Array(4000).fill(0)]);
+  assert.ok(queries.some(({ text }) => text.includes('binary_quantize(embedding)::bit(4001)')));
+  assert.ok(queries.some(({ text }) => text.includes('binary_quantize($1::vector)::bit(4001)')));
   assert.throws(() => new PostgresVectorStore(db, 2, 'vectors;DROP TABLE users'));
 });
 
@@ -103,6 +113,8 @@ test('PostgreSQL adapters work against a pgvector database', { skip: !process.en
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
   const messageTable = `ts_messages_${suffix}`;
   const vectorTable = `ts_vectors_${suffix}`;
+  const halfTable = `ts_half_${suffix}`;
+  const binaryTable = `ts_binary_${suffix}`;
   try {
     const room = new PostgresProjectConversationStore(pool, messageTable);
     await room.ensureSchema();
@@ -123,9 +135,23 @@ test('PostgreSQL adapters work against a pgvector database', { skip: !process.en
     assert.deepEqual((await store.search([1, 0], 5, { kind: 'policy' })).map(({ id }) => id), ['policy']);
     await store.delete(['policy']);
     assert.deepEqual((await store.search([1, 0])).map(({ id }) => id), ['generic', 'note']);
+
+    for (const [dimension, table] of [[2001, halfTable], [4001, binaryTable]]) {
+      const highDimension = new PostgresVectorStore(pool, dimension, table);
+      await highDimension.ensureSchema();
+      const closest = [1, ...Array(dimension - 1).fill(0)];
+      const other = [0, 1, ...Array(dimension - 2).fill(0)];
+      await highDimension.upsert([
+        { id: 'closest', text: 'closest', vector: closest },
+        { id: 'other', text: 'other', vector: other },
+      ]);
+      assert.equal((await highDimension.search(closest, 1))[0].id, 'closest');
+    }
   } finally {
     await pool.query(`DROP TABLE IF EXISTS "${messageTable}"`);
     await pool.query(`DROP TABLE IF EXISTS "${vectorTable}"`);
+    await pool.query(`DROP TABLE IF EXISTS "${halfTable}"`);
+    await pool.query(`DROP TABLE IF EXISTS "${binaryTable}"`);
     await pool.end();
   }
 });

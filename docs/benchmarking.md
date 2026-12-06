@@ -39,5 +39,6 @@ As medições abaixo são históricas e específicas do host local Intel i7-6820
 
 - 20.000 iterações: Go 6,19 µs/op, Python 1,14 µs/op e TypeScript 0,10 µs/op sem tools; com quatro tools paralelas, 34,94, 121,72 e 6,66 µs/op.
 - PostgreSQL local: aproximadamente 243 workflows/s em uma execução de 3.000 workflows com oito workers.
+- PostgreSQL local, execução de 2026-12-06: 30.000 workflows concluídos em 103,9 s, cerca de 289,3 workflows/s com oito workers, usando pgvector/pgvector:pg16 (pgvector 0.8.6) em Docker e cliente no host Intel i7-6820HQ.
 
-O número de workflows por segundo depende fortemente do PostgreSQL e do hardware. A comparação de linguagens mede referências mínimas; não deve ser interpretada como paridade funcional ou comparação de frameworks completos.
+O número de workflows por segundo depende fortemente do PostgreSQL e do hardware. A execução de 30.000 workflows levou cerca de 104 segundos e registra uma carga ampliada local, sem simular interrupções prolongadas nem failover de infraestrutura. A comparação de linguagens mede referências mínimas; não deve ser interpretada como paridade funcional ou comparação de frameworks completos.

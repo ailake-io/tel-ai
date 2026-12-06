@@ -2,7 +2,7 @@
 
 O SDK Python oferece `Agent`, fallback de providers, aprovação explícita de tools, salas em memória ou PostgreSQL para agentes, tools tipadas via type hints/Pydantic, sandbox WASM, vector stores JSON ou pgvector, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools Python normais e handlers continuam no processo Python; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md), [vector store](../../docs/vector-store.md) e [colaboração](../../docs/agent-collaboration.md).
 
-Para os adapters PostgreSQL, instale o extra `python -m pip install -e './sdks/python[postgres]'`. Eles usam psycopg 3; habilite a extensão `vector` no banco para usar `PostgresVectorStore`.
+Para os adapters PostgreSQL, instale o extra `python -m pip install -e './sdks/python[postgres]'`. Eles usam psycopg 3; habilite a extensão `vector` no banco para usar `PostgresVectorStore`. `ensure_schema()` cria a tabela e um índice HNSW selecionado pela dimensão; dimensões acima de 2.000 precisam de pgvector 0.7.0 ou posterior. Consulte o [guia de vector stores](../../docs/vector-store.md) para estratégias e limites de recall.
 
 ## Executar a partir do repositório
 

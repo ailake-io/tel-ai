@@ -2,6 +2,7 @@ package tel
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -154,7 +155,25 @@ func (s *PostgresVectorStore) EnsureSchema(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("create pgvector table: %w", err)
 	}
+	indexName := s.hnswIndexName()
+	var indexQuery string
+	switch {
+	case s.Dimension <= 2000:
+		indexQuery = fmt.Sprintf(`CREATE INDEX IF NOT EXISTS "%s" ON %s USING hnsw (embedding vector_cosine_ops)`, indexName, table)
+	case s.Dimension <= 4000:
+		indexQuery = fmt.Sprintf(`CREATE INDEX IF NOT EXISTS "%s" ON %s USING hnsw ((embedding::halfvec(%d)) halfvec_cosine_ops)`, indexName, table, s.Dimension)
+	default:
+		indexQuery = fmt.Sprintf(`CREATE INDEX IF NOT EXISTS "%s" ON %s USING hnsw ((binary_quantize(embedding)::bit(%d)) bit_hamming_ops)`, indexName, table, s.Dimension)
+	}
+	if _, err := s.DB.ExecContext(ctx, indexQuery); err != nil {
+		return fmt.Errorf("create pgvector HNSW index: %w", err)
+	}
 	return nil
+}
+
+func (s *PostgresVectorStore) hnswIndexName() string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", s.Table, s.Dimension)))
+	return fmt.Sprintf("tel_hnsw_%x", sum[:8])
 }
 
 func (s *PostgresVectorStore) Upsert(ctx context.Context, records []VectorRecord) error {
@@ -242,9 +261,25 @@ func (s *PostgresVectorStore) SearchVectorFiltered(ctx context.Context, vector [
 		return nil, fmt.Errorf("encode vector metadata filter: %w", err)
 	}
 	table := `"` + s.Table + `"`
-	query := fmt.Sprintf(`SELECT id, text_content, metadata, 1 - (embedding <=> $1::vector) AS score FROM %s
-		WHERE metadata @> $2::jsonb ORDER BY embedding <=> $1::vector LIMIT $3`, table)
-	rows, err := s.DB.QueryContext(ctx, query, pgvectorLiteral(vector), string(metadata), topK)
+	var query string
+	var args []any
+	if s.Dimension <= 2000 {
+		query = fmt.Sprintf(`SELECT id, text_content, metadata, 1 - (embedding <=> $1::vector) AS score FROM %s
+			WHERE metadata @> $2::jsonb ORDER BY embedding <=> $1::vector LIMIT $3`, table)
+		args = []any{pgvectorLiteral(vector), string(metadata), topK}
+	} else if s.Dimension <= 4000 {
+		query = fmt.Sprintf(`SELECT id, text_content, metadata, 1 - (embedding <=> $1::vector) AS score FROM %s
+			WHERE metadata @> $2::jsonb ORDER BY embedding::halfvec(%d) <=> $1::halfvec(%d) LIMIT $3`, table, s.Dimension, s.Dimension)
+		args = []any{pgvectorLiteral(vector), string(metadata), topK}
+	} else {
+		candidates := min(int(topK)*10, 1000)
+		query = fmt.Sprintf(`SELECT id, text_content, metadata, 1 - (embedding <=> $1::vector) AS score FROM (
+			SELECT id, text_content, metadata, embedding FROM %s WHERE metadata @> $2::jsonb
+			ORDER BY binary_quantize(embedding)::bit(%d) <~> binary_quantize($1::vector)::bit(%d) LIMIT $3
+		) AS candidates ORDER BY embedding <=> $1::vector LIMIT $4`, table, s.Dimension, s.Dimension)
+		args = []any{pgvectorLiteral(vector), string(metadata), candidates, topK}
+	}
+	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("search pgvector records: %w", err)
 	}

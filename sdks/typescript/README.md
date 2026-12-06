@@ -2,7 +2,7 @@
 
 O SDK TypeScript oferece `Agent`, fallback de providers, aprovação explícita de tools, salas em memória ou PostgreSQL para agentes, tools validadas por Zod, sandbox WASM, vector stores JSON ou pgvector, streaming, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools JavaScript normais e handlers rodam no processo Node.js; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md), [vector store](../../docs/vector-store.md) e [colaboração](../../docs/agent-collaboration.md).
 
-Os adapters PostgreSQL aceitam um `Pool` ou `Client` compatível com `node-postgres` (`pg`), que a aplicação instala e configura. Habilite a extensão `vector` no banco para usar `PostgresVectorStore`.
+Os adapters PostgreSQL aceitam um `Pool` ou `Client` compatível com `node-postgres` (`pg`), que a aplicação instala e configura. Habilite a extensão `vector` no banco para usar `PostgresVectorStore`. `ensureSchema()` cria a tabela e um índice HNSW selecionado pela dimensão; dimensões acima de 2.000 precisam de pgvector 0.7.0 ou posterior. Consulte o [guia de vector stores](../../docs/vector-store.md) para estratégias e limites de recall.
 
 ## Executar a partir do repositório
 

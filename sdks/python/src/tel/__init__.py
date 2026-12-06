@@ -305,6 +305,15 @@ class PostgresVectorStore(_PsycopgPostgresAdapter):
                 id text PRIMARY KEY, text_content text NOT NULL,
                 embedding vector({self.dimension}) NOT NULL,
                 metadata jsonb NOT NULL DEFAULT '{{}}'::jsonb)""")
+            index_hash = hashlib.sha256(f"{self._table[1:-1]}:{self.dimension}".encode()).hexdigest()[:16]
+            index = f'tel_hnsw_{index_hash}'
+            if self.dimension <= 2000:
+                index_sql = f'CREATE INDEX IF NOT EXISTS "{index}" ON {self._table} USING hnsw (embedding vector_cosine_ops)'
+            elif self.dimension <= 4000:
+                index_sql = f'CREATE INDEX IF NOT EXISTS "{index}" ON {self._table} USING hnsw ((embedding::halfvec({self.dimension})) halfvec_cosine_ops)'
+            else:
+                index_sql = f'CREATE INDEX IF NOT EXISTS "{index}" ON {self._table} USING hnsw ((binary_quantize(embedding)::bit({self.dimension})) bit_hamming_ops)'
+            connection.execute(index_sql)
 
     def upsert(self, records: list[dict[str, Any]]) -> None:
         seen: set[str] = set()
@@ -331,12 +340,24 @@ class PostgresVectorStore(_PsycopgPostgresAdapter):
         self._validate_vector(vector)
         if not 1 <= top_k <= 100:
             raise ValueError("top_k must be between 1 and 100")
+        literal = self._vector_literal(vector)
+        if self.dimension <= 2000:
+            query = (f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM {self._table} "
+                     "WHERE metadata @> %s::jsonb ORDER BY embedding <=> %s::vector LIMIT %s")
+            params = (literal, json.dumps(metadata_filter or {}), literal, top_k)
+        elif self.dimension <= 4000:
+            query = (f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM {self._table} "
+                     f"WHERE metadata @> %s::jsonb ORDER BY embedding::halfvec({self.dimension}) <=> %s::halfvec({self.dimension}) LIMIT %s")
+            params = (literal, json.dumps(metadata_filter or {}), literal, top_k)
+        else:
+            candidate_limit = min(top_k * 10, 1000)
+            query = (f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM ("
+                     f"SELECT id, text_content, metadata, embedding FROM {self._table} WHERE metadata @> %s::jsonb "
+                     f"ORDER BY binary_quantize(embedding)::bit({self.dimension}) <~> binary_quantize(%s::vector)::bit({self.dimension}) LIMIT %s"
+                     f") AS candidates ORDER BY embedding <=> %s::vector LIMIT %s")
+            params = (literal, json.dumps(metadata_filter or {}), literal, candidate_limit, literal, top_k)
         with self._connection() as connection:
-            rows = connection.execute(
-                f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM {self._table} "
-                "WHERE metadata @> %s::jsonb ORDER BY embedding <=> %s::vector LIMIT %s",
-                (self._vector_literal(vector), json.dumps(metadata_filter or {}), self._vector_literal(vector), top_k),
-            ).fetchall()
+            rows = connection.execute(query, params).fetchall()
         results = []
         for row in rows:
             metadata = row[2]

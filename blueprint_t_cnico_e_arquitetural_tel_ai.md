@@ -60,7 +60,7 @@ O CLI é consultado com `tel help`; exemplos prontos e comandos de execução es
 
 O CI testa Go, Python e TypeScript, builds limpos e smoke tests de pacotes em Linux, macOS e Windows nas arquiteturas configuradas. Builds de release anexados a tags geram wheels Python e tarballs npm com Engines nativos. O repositório ainda não publica automaticamente no PyPI ou npm.
 
-Testes locais cobrem protocolos de providers com fixtures e o uso de Ollama. Ainda falta validar adapters com contas e endpoints hospedados, exportação contra collectors OTLP remotos e executar soak tests prolongados de workflows PostgreSQL em infraestrutura representativa. Os benchmarks e limites medidos estão em [`docs/benchmarking.md`](docs/benchmarking.md); valores são específicos do ambiente e não indicam paridade funcional com outros frameworks.
+Testes locais cobrem protocolos de providers com fixtures e Ollama: tool calling nos SDKs, saída estruturada, eval com judge e embeddings com pgvector. A exportação OTLP foi verificada contra um collector local. Uma execução local de 30.000 workflows PostgreSQL terminou em 103,9 s; ainda falta o soak prolongado em infraestrutura representativa. Também faltam validar adapters com contas e endpoints hospedados e a exportação contra collectors remotos autenticados. Os benchmarks e limites medidos estão em [`docs/benchmarking.md`](docs/benchmarking.md); valores são específicos do ambiente e não indicam paridade funcional com outros frameworks.
 
 ## Estrutura atual do repositório
 

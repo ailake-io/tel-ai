@@ -45,6 +45,16 @@ class SDKTests(unittest.TestCase):
         self.assertEqual(result[0]["document"]["id"], "doc")
         self.assertTrue(any("CREATE EXTENSION IF NOT EXISTS vector" in query for query, _ in Connection.statements))
         self.assertTrue(any("<=>" in query and "@>" in query for query, _ in Connection.statements))
+        self.assertTrue(any("USING hnsw (embedding vector_cosine_ops)" in query for query, _ in Connection.statements))
+        half = PostgresVectorStore("postgres://test", 2001, connection_factory=factory)
+        half.ensure_schema()
+        half.search([1.0] + [0.0] * 2000)
+        self.assertTrue(any("embedding::halfvec(2001)" in query for query, _ in Connection.statements))
+        binary = PostgresVectorStore("postgres://test", 4001, connection_factory=factory)
+        binary.ensure_schema()
+        binary.search([1.0] + [0.0] * 4000)
+        self.assertTrue(any("binary_quantize(embedding)::bit(4001)" in query for query, _ in Connection.statements))
+        self.assertTrue(any("binary_quantize(%s::vector)::bit(4001)" in query for query, _ in Connection.statements))
 
     @unittest.skipUnless(os.environ.get("TEL_TEST_DATABASE_URL"), "TEL_TEST_DATABASE_URL is not set")
     def test_postgres_adapters_against_pgvector_database(self):
@@ -53,6 +63,8 @@ class SDKTests(unittest.TestCase):
         suffix = uuid.uuid4().hex[:12]
         message_table = f"py_messages_{suffix}"
         vector_table = f"py_vectors_{suffix}"
+        half_table = f"py_half_{suffix}"
+        binary_table = f"py_binary_{suffix}"
         room = PostgresProjectConversationStore(dsn, message_table)
         store = PostgresVectorStore(dsn, 2, vector_table)
         try:
@@ -74,10 +86,22 @@ class SDKTests(unittest.TestCase):
             self.assertEqual([hit["document"]["id"] for hit in hits], ["policy"])
             store.delete(["policy"])
             self.assertEqual([hit["document"]["id"] for hit in store.search([1, 0])], ["generic", "note"])
+            for dimension, table in ((2001, half_table), (4001, binary_table)):
+                high_dimension = PostgresVectorStore(dsn, dimension, table)
+                high_dimension.ensure_schema()
+                closest = [1.0] + [0.0] * (dimension - 1)
+                other = [0.0, 1.0] + [0.0] * (dimension - 2)
+                high_dimension.upsert([
+                    {"id": "closest", "text": "closest", "vector": closest},
+                    {"id": "other", "text": "other", "vector": other},
+                ])
+                self.assertEqual(high_dimension.search(closest, 1)[0]["document"]["id"], "closest")
         finally:
             with psycopg.connect(dsn) as connection:
                 connection.execute(f'DROP TABLE IF EXISTS "{message_table}"')
                 connection.execute(f'DROP TABLE IF EXISTS "{vector_table}"')
+                connection.execute(f'DROP TABLE IF EXISTS "{half_table}"')
+                connection.execute(f'DROP TABLE IF EXISTS "{binary_table}"')
 
     def test_tool_decorator_builds_strict_pydantic_schema(self):
         @tool

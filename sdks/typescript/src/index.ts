@@ -1156,6 +1156,14 @@ export class PostgresVectorStore implements VectorSearchStore {
     await this.db.query(`CREATE TABLE IF NOT EXISTS ${this.table} (
       id text PRIMARY KEY, text_content text NOT NULL, embedding vector(${this.dimension}) NOT NULL,
       metadata jsonb NOT NULL DEFAULT '{}'::jsonb)`);
+    const index = `tel_hnsw_${createHash('sha256').update(`${this.table.slice(1, -1)}:${this.dimension}`).digest('hex').slice(0, 16)}`;
+    if (this.dimension <= 2000) {
+      await this.db.query(`CREATE INDEX IF NOT EXISTS "${index}" ON ${this.table} USING hnsw (embedding vector_cosine_ops)`);
+    } else if (this.dimension <= 4000) {
+      await this.db.query(`CREATE INDEX IF NOT EXISTS "${index}" ON ${this.table} USING hnsw ((embedding::halfvec(${this.dimension})) halfvec_cosine_ops)`);
+    } else {
+      await this.db.query(`CREATE INDEX IF NOT EXISTS "${index}" ON ${this.table} USING hnsw ((binary_quantize(embedding)::bit(${this.dimension})) bit_hamming_ops)`);
+    }
   }
 
   async upsert(records: VectorRecord[]): Promise<void> {
@@ -1180,10 +1188,23 @@ export class PostgresVectorStore implements VectorSearchStore {
     this.validateVector(vector);
     if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error('topK must be between 1 and 100');
     const literal = this.vectorLiteral(vector);
-    const result = await this.db.query<VectorMatch>(
-      `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM ${this.table} WHERE metadata @> $2::jsonb ORDER BY embedding <=> $1::vector LIMIT $3`,
-      [literal, JSON.stringify(metadataFilter ?? {}), topK],
-    );
+    let query: string;
+    let values: unknown[];
+    if (this.dimension <= 2000) {
+      query = `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM ${this.table} WHERE metadata @> $2::jsonb ORDER BY embedding <=> $1::vector LIMIT $3`;
+      values = [literal, JSON.stringify(metadataFilter ?? {}), topK];
+    } else if (this.dimension <= 4000) {
+      query = `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM ${this.table} WHERE metadata @> $2::jsonb ORDER BY embedding::halfvec(${this.dimension}) <=> $1::halfvec(${this.dimension}) LIMIT $3`;
+      values = [literal, JSON.stringify(metadataFilter ?? {}), topK];
+    } else {
+      const candidateLimit = Math.min(topK * 10, 1000);
+      query = `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM (
+        SELECT id, text_content, metadata, embedding FROM ${this.table} WHERE metadata @> $2::jsonb
+        ORDER BY binary_quantize(embedding)::bit(${this.dimension}) <~> binary_quantize($1::vector)::bit(${this.dimension}) LIMIT $3
+      ) AS candidates ORDER BY embedding <=> $1::vector LIMIT $4`;
+      values = [literal, JSON.stringify(metadataFilter ?? {}), candidateLimit, topK];
+    }
+    const result = await this.db.query<VectorMatch>(query, values);
     return result.rows.map((row) => ({ ...row, ...(row.metadata && typeof row.metadata === 'string' ? { metadata: JSON.parse(row.metadata) as VectorRecord['metadata'] } : {}) }));
   }
 

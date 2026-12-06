@@ -4,7 +4,7 @@ O tel-ai inclui um vector store embutido nos SDKs Python, TypeScript e Go. O ín
 
 O projeto armazena embeddings, mas não inclui um modelo para gerá-los. A aplicação fornece uma função de embedding para os documentos e para a consulta; os vetores precisam ter a mesma dimensão. O exemplo abaixo usa vetores fixos apenas para demonstrar a API.
 
-Para armazenamento compartilhado e persistente, os SDKs também incluem adapters PostgreSQL com pgvector. Informe a dimensão do embedding ao criar o store e chame `ensure_schema`/`EnsureSchema` uma vez durante a implantação. O adapter habilita a extensão `vector` e cria a tabela. A conta precisa ter permissão para criar a extensão; em bancos gerenciados, habilite `vector` pelo painel do provedor antes.
+Para armazenamento compartilhado e persistente, os SDKs também incluem adapters PostgreSQL com pgvector. Informe a dimensão do embedding ao criar o store e chame `ensure_schema`/`EnsureSchema` uma vez durante a implantação. O adapter habilita a extensão `vector`, cria a tabela e escolhe uma estratégia de índice HNSW compatível com a dimensão. A conta precisa ter permissão para criar a extensão e o índice; em bancos gerenciados, habilite `vector` pelo painel do provedor antes. A criação do índice pode levar tempo e consumir memória em tabelas existentes grandes; execute `ensure_schema` durante a implantação, não no caminho de cada requisição.
 
 ## Python
 
@@ -103,4 +103,12 @@ await store.upsert([{ id: 'policy-1', text: '...', vector: embedding, metadata: 
 const matches = await store.search(queryEmbedding, 5, { source: 'policy' });
 ```
 
-Os adapters usam `vector` de dimensão fixa, busca por distância cosseno (`<=>`) e containment JSONB para filtros de metadata. Eles não criam índice aproximado por padrão; para coleções grandes, crie um índice HNSW após avaliar memória e latência, por exemplo `CREATE INDEX ... USING hnsw (embedding vector_cosine_ops)`. O índice HNSW do pgvector para tipo `vector` aceita até 2.000 dimensões; acima disso, use busca exata ou outro tipo de vetor suportado pela sua versão do pgvector. A dimensão deve ser consistente com o modelo de embedding.
+Os adapters armazenam vetores `vector` de dimensão fixa, usam distância cosseno (`<=>`) e containment JSONB para filtros de metadata. `ensure_schema` cria automaticamente um índice HNSW adequado à dimensão:
+
+| Dimensão | Índice e busca |
+|---|---|
+| Até 2.000 | HNSW cosine diretamente sobre `vector`. |
+| 2.001–4.000 | HNSW sobre a expressão `embedding::halfvec(d)` e ordenação em meia precisão. O score retornado continua calculado com o vetor original. |
+| 4.001–16.000 | HNSW sobre `binary_quantize(embedding)` com distância de Hamming; o adapter recupera até `min(top_k × 10, 1.000)` candidatos e os reordena pela distância cosseno original. |
+
+Todas as rotas HNSW são busca aproximada e podem trocar algum recall por latência. `halfvec` e quantização binária precisam de pgvector 0.7.0 ou posterior. Entre 2.001 e 4.000 dimensões, a meia precisão pode mudar ligeiramente a ordem dos vizinhos. Acima de 4.000, a quantização binária pode reduzir mais o recall; o reranking melhora a ordem dos candidatos, mas não recupera documentos que não entraram no conjunto inicial. Filtros de metadata também são aplicados durante a busca e podem resultar em menos de `top_k` resultados em coleções grandes ou filtros muito seletivos. HNSW usa mais memória e tem custo de criação e atualização; avalie memória, latência e recall com os embeddings e filtros reais da aplicação. A dimensão deve ser igual à produzida pelo modelo de embedding.
