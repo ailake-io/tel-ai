@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import inspect
 import json
+import math
 import os
 import platform
+import re
 import shutil
 import threading
 import sys
 import tempfile
-from dataclasses import dataclass
+from datetime import datetime, timezone
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, TypeVar, get_type_hints
 
@@ -34,6 +38,15 @@ class Provider:
     project: str | None = None
     location: str | None = None
     api_version: str | None = None
+    fallbacks: tuple["ProviderFallback", ...] = ()
+
+    @classmethod
+    def with_fallbacks(cls, primary: "Provider", *fallbacks: "Provider | ProviderFallback") -> "Provider":
+        """Try providers in order; ProviderFallback can map a provider model ID."""
+        normalized = tuple(item if isinstance(item, ProviderFallback) else ProviderFallback(item) for item in fallbacks)
+        if any(fallback.provider.fallbacks for fallback in normalized):
+            raise ValueError("nested provider fallbacks are not supported")
+        return replace(primary, fallbacks=(*primary.fallbacks, *normalized))
 
     @classmethod
     def openai_compatible(
@@ -133,6 +146,12 @@ class Provider:
 
 
 @dataclass(frozen=True)
+class ProviderFallback:
+    provider: Provider
+    model: str | None = None
+
+
+@dataclass(frozen=True)
 class Tool:
     name: str
     description: str
@@ -140,6 +159,9 @@ class Tool:
     input_model: type[BaseModel]
     execute: Callable[..., Any]
     subagent: "Agent | None" = None
+    sandbox_module: bytes | None = None
+    sandbox_config: dict[str, int] | None = None
+    requires_approval: bool = False
 
 
 def tool(function: F) -> Tool:
@@ -158,6 +180,278 @@ def tool(function: F) -> Tool:
         **fields,
     )
     return Tool(function.__name__, inspect.getdoc(function) or "", input_model.model_json_schema(), input_model, function)
+
+
+def require_approval(selected: Tool) -> Tool:
+    """Return a copy of a tool that must be approved before it executes."""
+    return replace(selected, requires_approval=True)
+
+
+class InMemoryProjectConversation:
+    """Thread-safe project room shared by agents in one application process."""
+
+    def __init__(self, max_messages: int = 10000) -> None:
+        if max_messages <= 0:
+            raise ValueError("max_messages must be positive")
+        self._lock = threading.RLock()
+        self._next_id = 0
+        self._max_messages = max_messages
+        self._messages: list[dict[str, Any]] = []
+
+    def send(self, sender: str, content: str, recipient: str | None = None) -> dict[str, Any]:
+        if not sender.strip() or not content.strip() or len(content.encode("utf-8")) > 64 * 1024:
+            raise ValueError("project message requires a sender and content up to 64 KiB")
+        with self._lock:
+            self._next_id += 1
+            message = {
+                "id": self._next_id, "sender": sender, "content": content,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if recipient:
+                message["recipient"] = recipient
+            self._messages.append(message)
+            self._messages = self._messages[-self._max_messages:]
+            return dict(message)
+
+    def read(self, reader: str, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if not reader:
+            raise ValueError("reader agent ID is required")
+        if not 1 <= limit <= 100:
+            raise ValueError("message limit must be between 1 and 100")
+        with self._lock:
+            return [dict(message) for message in self._messages
+                    if message["id"] > after_id and (message.get("recipient") in (None, reader) or message["sender"] == reader)][:limit]
+
+
+class _PsycopgPostgresAdapter:
+    def __init__(self, dsn: str, table: str, connection_factory: Any | None = None) -> None:
+        if not dsn.strip():
+            raise ValueError("PostgreSQL DSN is required")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", table):
+            raise ValueError("table must be a simple SQL identifier of at most 63 characters")
+        if connection_factory is None:
+            try:
+                import psycopg
+            except ImportError as exc:
+                raise RuntimeError("Install tel-ai[postgres] to use PostgreSQL adapters") from exc
+            connection_factory = psycopg.connect
+        self._dsn = dsn
+        self._connect = connection_factory
+        self._table = f'"{table}"'
+
+    def _connection(self) -> Any:
+        return self._connect(self._dsn)
+
+
+class PostgresProjectConversationStore(_PsycopgPostgresAdapter):
+    """Persist project-room messages using psycopg 3 and PostgreSQL."""
+
+    def __init__(self, dsn: str, table: str = "tel_project_messages", connection_factory: Any | None = None, room_id: str = "default") -> None:
+        super().__init__(dsn, table, connection_factory)
+        if not room_id.strip():
+            raise ValueError("project room ID is required")
+        self.room_id = room_id
+
+    def ensure_schema(self) -> None:
+        with self._connection() as connection:
+            connection.execute(f"""CREATE TABLE IF NOT EXISTS {self._table} (
+                id bigserial PRIMARY KEY, room_id text NOT NULL DEFAULT 'default', sender text NOT NULL, recipient text,
+                content text NOT NULL CHECK (octet_length(content) <= 65536),
+                created_at timestamptz NOT NULL DEFAULT now())""")
+            connection.execute(f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS room_id text NOT NULL DEFAULT 'default'")
+            table_name = self._table.strip('"')
+            index_name = "tel_msg_" + hashlib.sha256(table_name.encode()).hexdigest()[:10] + "_room_recipient_idx"
+            connection.execute(f'CREATE INDEX IF NOT EXISTS "{index_name}" ON {self._table}(room_id, recipient, id)')
+
+    def send(self, sender: str, content: str, recipient: str | None = None) -> dict[str, Any]:
+        if not sender or not content or len(content.encode("utf-8")) > 64 * 1024:
+            raise ValueError("project message requires a sender and content up to 64 KiB")
+        with self._connection() as connection:
+            row = connection.execute(
+                f"WITH room_lock AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))) "
+                f"INSERT INTO {self._table}(room_id, sender, recipient, content) "
+                "SELECT %s, %s, %s, %s FROM room_lock RETURNING id, sender, recipient, content, created_at",
+                (self.room_id, self.room_id, sender, recipient or None, content),
+            ).fetchone()
+        return {"id": row[0], "sender": row[1], "recipient": row[2], "content": row[3], "created_at": row[4].isoformat()}
+
+    def read(self, reader: str, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if not reader:
+            raise ValueError("reader agent ID is required")
+        if after_id < 0 or not 1 <= limit <= 100:
+            raise ValueError("after_id must be non-negative and limit must be between 1 and 100")
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT id, sender, recipient, content, created_at FROM {self._table} "
+                "WHERE room_id = %s AND id > %s AND (recipient IS NULL OR recipient = %s OR sender = %s) "
+                "ORDER BY id LIMIT %s", (self.room_id, after_id, reader, reader, limit),
+            ).fetchall()
+        return [{"id": row[0], "sender": row[1], "recipient": row[2], "content": row[3], "created_at": row[4].isoformat()} for row in rows]
+
+
+class PostgresVectorStore(_PsycopgPostgresAdapter):
+    """Store fixed-dimension embeddings in pgvector using psycopg 3."""
+
+    def __init__(self, dsn: str, dimension: int, table: str = "tel_vectors", connection_factory: Any | None = None) -> None:
+        super().__init__(dsn, table, connection_factory)
+        if not isinstance(dimension, int) or not 1 <= dimension <= 16000:
+            raise ValueError("vector dimension must be between 1 and 16000")
+        self.dimension = dimension
+
+    def ensure_schema(self) -> None:
+        with self._connection() as connection:
+            connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            connection.execute(f"""CREATE TABLE IF NOT EXISTS {self._table} (
+                id text PRIMARY KEY, text_content text NOT NULL,
+                embedding vector({self.dimension}) NOT NULL,
+                metadata jsonb NOT NULL DEFAULT '{{}}'::jsonb)""")
+            index_hash = hashlib.sha256(f"{self._table[1:-1]}:{self.dimension}".encode()).hexdigest()[:16]
+            index = f'tel_hnsw_{index_hash}'
+            if self.dimension <= 2000:
+                index_sql = f'CREATE INDEX IF NOT EXISTS "{index}" ON {self._table} USING hnsw (embedding vector_cosine_ops)'
+            elif self.dimension <= 4000:
+                index_sql = f'CREATE INDEX IF NOT EXISTS "{index}" ON {self._table} USING hnsw ((embedding::halfvec({self.dimension})) halfvec_cosine_ops)'
+            else:
+                index_sql = f'CREATE INDEX IF NOT EXISTS "{index}" ON {self._table} USING hnsw ((binary_quantize(embedding)::bit({self.dimension})) bit_hamming_ops)'
+            connection.execute(index_sql)
+
+    def upsert(self, records: list[dict[str, Any]]) -> None:
+        seen: set[str] = set()
+        for record in records:
+            self._validate_record(record)
+            if record["id"] in seen:
+                raise ValueError(f"duplicate vector record id {record['id']!r} in upsert")
+            seen.add(record["id"])
+        with self._connection() as connection:
+            for record in records:
+                connection.execute(
+                    f"INSERT INTO {self._table}(id, text_content, embedding, metadata) VALUES (%s, %s, %s::vector, %s::jsonb) "
+                    "ON CONFLICT(id) DO UPDATE SET text_content=EXCLUDED.text_content, embedding=EXCLUDED.embedding, metadata=EXCLUDED.metadata",
+                    (record["id"], record["text"], self._vector_literal(record["vector"]), json.dumps(record.get("metadata", {}))),
+                )
+
+    def delete(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        with self._connection() as connection:
+            connection.execute(f"DELETE FROM {self._table} WHERE id = ANY(%s)", (ids,))
+
+    def search(self, vector: list[float], top_k: int = 5, metadata_filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self._validate_vector(vector)
+        if not 1 <= top_k <= 100:
+            raise ValueError("top_k must be between 1 and 100")
+        literal = self._vector_literal(vector)
+        if self.dimension <= 2000:
+            query = (f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM {self._table} "
+                     "WHERE metadata @> %s::jsonb ORDER BY embedding <=> %s::vector LIMIT %s")
+            params = (literal, json.dumps(metadata_filter or {}), literal, top_k)
+        elif self.dimension <= 4000:
+            query = (f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM {self._table} "
+                     f"WHERE metadata @> %s::jsonb ORDER BY embedding::halfvec({self.dimension}) <=> %s::halfvec({self.dimension}) LIMIT %s")
+            params = (literal, json.dumps(metadata_filter or {}), literal, top_k)
+        else:
+            candidate_limit = min(top_k * 10, 1000)
+            query = (f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM ("
+                     f"SELECT id, text_content, metadata, embedding FROM {self._table} WHERE metadata @> %s::jsonb "
+                     f"ORDER BY binary_quantize(embedding)::bit({self.dimension}) <~> binary_quantize(%s::vector)::bit({self.dimension}) LIMIT %s"
+                     f") AS candidates ORDER BY embedding <=> %s::vector LIMIT %s")
+            params = (literal, json.dumps(metadata_filter or {}), literal, candidate_limit, literal, top_k)
+        with self._connection() as connection:
+            rows = connection.execute(query, params).fetchall()
+        results = []
+        for row in rows:
+            metadata = row[2]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            results.append({"document": {"id": row[0], "text": row[1], "metadata": metadata}, "score": float(row[3])})
+        return results
+
+    def _validate_record(self, record: dict[str, Any]) -> None:
+        if not isinstance(record.get("id"), str) or not record["id"].strip() or not isinstance(record.get("text"), str) or not record["text"].strip():
+            raise ValueError("vector record requires a non-empty id and text")
+        self._validate_vector(record.get("vector"))
+        if not isinstance(record.get("metadata", {}), dict):
+            raise ValueError("vector record metadata must be an object")
+
+    def _validate_vector(self, vector: Any) -> None:
+        if not isinstance(vector, (list, tuple)) or len(vector) != self.dimension:
+            raise ValueError(f"vector dimension must be {self.dimension}")
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector):
+            raise ValueError("vector values must be finite numbers")
+        if not any(value != 0 for value in vector):
+            raise ValueError("vector cannot be zero")
+
+    @staticmethod
+    def _vector_literal(vector: list[float]) -> str:
+        return "[" + ",".join(repr(float(value)) for value in vector) + "]"
+
+
+def project_conversation_tools(room: Any, agent_id: str) -> list[Tool]:
+    """Create send/read tools for an agent that shares the supplied project room."""
+    if not agent_id.strip():
+        raise ValueError("agent_id is required")
+    send_input = create_model(
+        "SendProjectMessageInput", recipient=(str | None, None), content=(str, ...),
+        __config__=ConfigDict(extra="forbid"),
+    )
+    read_input = create_model(
+        "ReadProjectConversationInput", after_id=(int, 0), limit=(int, 50),
+        __config__=ConfigDict(extra="forbid"),
+    )
+    async def send_message(recipient: str | None = None, content: str = "") -> dict[str, Any]:
+        if isinstance(room, PostgresProjectConversationStore):
+            return await asyncio.to_thread(room.send, agent_id, content, recipient)
+        result = room.send(agent_id, content, recipient)
+        return await result if inspect.isawaitable(result) else result
+    async def read_messages(after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(room, PostgresProjectConversationStore):
+            return await asyncio.to_thread(room.read, agent_id, after_id, limit)
+        result = room.read(agent_id, after_id, limit)
+        return await result if inspect.isawaitable(result) else result
+    return [
+        Tool("send_project_message", "Send a message to one agent or broadcast to the project room.",
+             send_input.model_json_schema(), send_input, send_message),
+        Tool("read_project_conversation", "Read project-room messages visible to this agent.",
+             read_input.model_json_schema(), read_input, read_messages),
+    ]
+
+
+def wasm_tool(
+    name: str,
+    description: str,
+    input_schema: dict[str, Any],
+    module_path: str | Path,
+    *,
+    timeout: float = 5,
+    memory_pages: int = 64,
+    max_input_bytes: int = 1 << 20,
+    max_output_bytes: int = 1 << 20,
+) -> Tool:
+    """Load a capability-free WebAssembly tool for execution by the Go Engine."""
+    if not name.strip() or not description.strip() or not isinstance(input_schema, dict):
+        raise ValueError("WASM tools require name, description, and an object input schema")
+    if not 0.001 <= timeout <= 60 or not 1 <= memory_pages <= 1024:
+        raise ValueError("WASM timeout must be 1ms..60s and memory_pages 1..1024")
+    if not 1 <= max_input_bytes <= 1 << 20 or not 1 <= max_output_bytes <= 1 << 20:
+        raise ValueError("WASM input and output limits must be 1..1048576 bytes")
+    module = Path(module_path).read_bytes()
+    if not module or len(module) > 16 << 20:
+        raise ValueError("WASM module must be between 1 byte and 16 MiB")
+    input_model = create_model("SandboxedToolInput", __config__=ConfigDict(extra="allow"))
+
+    def not_executed_in_sdk(**_: Any) -> None:
+        raise RuntimeError("sandboxed tools must be executed by the tel Engine")
+
+    return Tool(
+        name, description, input_schema, input_model, not_executed_in_sdk,
+        sandbox_module=module,
+        sandbox_config={
+            "timeout_millis": max(1, int(timeout * 1000)),
+            "memory_pages": memory_pages,
+            "max_input_bytes": max_input_bytes,
+            "max_output_bytes": max_output_bytes,
+        },
+    )
 
 
 @dataclass
@@ -598,6 +892,7 @@ class Agent:
         max_retries: int = 0,
         retry_initial_backoff: float = 0.1,
         retry_max_backoff: float = 2.0,
+        approve_tool: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         if max_steps <= 0 or max_output_tokens <= 0 or max_parallel_tools <= 0 or timeout <= 0 or max_delegation_depth < 0 or not 0 <= max_retries <= 9 or retry_initial_backoff <= 0 or retry_max_backoff < retry_initial_backoff:
             raise ValueError("max_steps, max_output_tokens, max_parallel_tools, and timeout must be positive")
@@ -636,6 +931,7 @@ class Agent:
         self.max_retries = max_retries
         self.retry_initial_backoff = retry_initial_backoff
         self.retry_max_backoff = retry_max_backoff
+        self.approve_tool = approve_tool
         if any(item.subagent is not None for item in self.tools) and max_delegation_depth == 0:
             raise ValueError("subagent tools require max_delegation_depth > 0")
 
@@ -686,10 +982,19 @@ class Agent:
         schema = self.output_schema
         if isinstance(schema, type) and issubclass(schema, BaseModel):
             schema = schema.model_json_schema()
-        wire_tools = [
-            {"name": item.name, "description": item.description, "input_schema": item.input_schema, "delegates": item.subagent is not None}
-            for item in self.tools
-        ]
+        wire_tools = []
+        for item in self.tools:
+            wire_tool = {
+                "name": item.name,
+                "description": item.description,
+                "input_schema": item.input_schema,
+                "delegates": item.subagent is not None,
+                "requires_approval": item.requires_approval,
+            }
+            if item.sandbox_module is not None:
+                wire_tool["sandbox_module"] = base64.b64encode(item.sandbox_module).decode("ascii")
+                wire_tool["sandbox"] = item.sandbox_config or {}
+            wire_tools.append(wire_tool)
         run_max_steps = min(self.max_steps, max_steps) if max_steps is not None else self.max_steps
         run_max_output_tokens = min(self.max_output_tokens, max_output_tokens) if max_output_tokens is not None else self.max_output_tokens
         if run_max_steps <= 0 or run_max_output_tokens <= 0:
@@ -725,6 +1030,21 @@ class Agent:
                 "project": self.provider.project,
                 "location": self.provider.location,
                 "api_version": self.provider.api_version,
+                "fallbacks": [
+                    {
+                        "type": fallback.provider.protocol, "name": fallback.provider.name,
+                        "base_url": fallback.provider.base_url, "api_key_env": fallback.provider.api_key_env,
+                        "capabilities": {
+                            "streaming": fallback.provider.streaming,
+                            "tool_calling": fallback.provider.tool_calling,
+                            "structured_output": fallback.provider.structured_output,
+                        },
+                        "region": fallback.provider.region, "project": fallback.provider.project,
+                        "location": fallback.provider.location, "api_version": fallback.provider.api_version,
+                        "model": fallback.model,
+                    }
+                    for fallback in self.provider.fallbacks
+                ],
             },
             "tools": wire_tools,
         }
@@ -808,12 +1128,22 @@ class Agent:
 
     async def _answer_tool(self, process: asyncio.subprocess.Process, event: dict[str, Any], tools: dict[str, Tool]) -> None:
         assert process.stdin
+        approved = False
         try:
             selected = tools[event["tool"]]
             raw_arguments = event.get("arguments") or {}
             if isinstance(raw_arguments, str):
                 raw_arguments = json.loads(raw_arguments)
             arguments = selected.input_model.model_validate(raw_arguments)
+            if selected.requires_approval or event.get("requires_approval", False):
+                if self.approve_tool is None:
+                    raise PermissionError(f"tool {selected.name!r} requires approval but no approve_tool callback is configured")
+                decision = self.approve_tool({"tool": selected.name, "arguments": arguments.model_dump(), "call_id": event.get("call_id")})
+                if inspect.isawaitable(decision):
+                    decision = await decision
+                if decision is not True:
+                    raise PermissionError(f"tool {selected.name!r} was denied")
+                approved = True
             if selected.subagent is not None:
                 depth = int(event.get("delegation_depth", 0))
                 maximum = int(event.get("max_delegation_depth", self.max_delegation_depth))
@@ -832,15 +1162,16 @@ class Agent:
                     "output": {"output": child_output, "trace_id": child.trace_id},
                     "delegated": True, "steps": child.steps,
                     "usage": {"input_tokens": child.usage.get("input_tokens", 0), "output_tokens": child.usage.get("output_tokens", 0)},
+                    **({"approved": True} if approved else {}),
                 }
             elif inspect.iscoroutinefunction(selected.execute):
                 value = await selected.execute(**arguments.model_dump())
-                response = {"type": "tool.result", "call_id": event["call_id"], "output": value}
+                response = {"type": "tool.result", "call_id": event["call_id"], "output": value, **({"approved": True} if approved else {})}
             else:
                 value = await asyncio.to_thread(selected.execute, **arguments.model_dump())
-                response = {"type": "tool.result", "call_id": event["call_id"], "output": value}
+                response = {"type": "tool.result", "call_id": event["call_id"], "output": value, **({"approved": True} if approved else {})}
         except Exception as error:
-            response = {"type": "tool.result", "call_id": event["call_id"], "error": str(error)}
+            response = {"type": "tool.result", "call_id": event["call_id"], "error": str(error), **({"approved": True} if approved else {})}
             if "selected" in locals() and selected.subagent is not None:
                 response.update({
                     "delegated": True,
@@ -967,8 +1298,143 @@ def retriever_tool(
     return Tool(name, description, schema, model, execute)
 
 
+class FileVectorStore:
+    """Single-process local vector index using exact cosine similarity."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._records: dict[str, dict[str, Any]] = {}
+        self._dimension = 0
+        if self.path.exists():
+            try:
+                index = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise ValueError(f"could not read vector index: {error}") from error
+            if index.get("version") != 1 or not isinstance(index.get("records"), list):
+                raise ValueError("unsupported or invalid vector index")
+            self._dimension = index.get("dimension", 0)
+            if not isinstance(self._dimension, int) or self._dimension < 0 or (self._dimension == 0 and index["records"]):
+                raise ValueError("vector index has an invalid dimension")
+            for record in index["records"]:
+                self._validate_record(record, self._dimension)
+                if record["id"] in self._records:
+                    raise ValueError(f"duplicate vector record id {record['id']!r}")
+                self._records[record["id"]] = record
+
+    def upsert(self, records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        with self._lock:
+            dimension = self._dimension or len(records[0].get("vector", []))
+            seen: set[str] = set()
+            for record in records:
+                self._validate_record(record, dimension)
+                if record["id"] in seen:
+                    raise ValueError(f"duplicate vector record id {record['id']!r} in upsert")
+                seen.add(record["id"])
+            updated = {key: self._clone_record(value) for key, value in self._records.items()}
+            updated.update({record["id"]: self._clone_record(record) for record in records})
+            self._write_index(dimension, updated)
+            self._records, self._dimension = updated, dimension
+
+    def delete(self, ids: list[str]) -> None:
+        with self._lock:
+            if not self._dimension and not self._records:
+                return
+            deleted = set(ids)
+            updated = {key: value for key, value in self._records.items() if key not in deleted}
+            self._write_index(self._dimension, updated)
+            self._records = updated
+
+    def search(self, vector: list[float], top_k: int = 5,
+               metadata_filter: dict[str, str | int | float | bool | None] | None = None) -> list[dict[str, Any]]:
+        if not 1 <= top_k <= 100:
+            raise ValueError("top_k must be between 1 and 100")
+        query_norm = self._norm(vector)
+        with self._lock:
+            if not self._dimension or len(vector) != self._dimension:
+                raise ValueError(f"query vector dimension {len(vector)} does not match index dimension {self._dimension}")
+            matches = []
+            for record in self._records.values():
+                metadata = record.get("metadata") or {}
+                if metadata_filter and any(metadata.get(key, object()) != value for key, value in metadata_filter.items()):
+                    continue
+                candidate = record["vector"]
+                score = sum(float(a) * float(b) for a, b in zip(vector, candidate)) / (query_norm * self._norm(candidate))
+                matches.append({
+                    "id": record["id"], "text": record["text"],
+                    **({"metadata": record["metadata"]} if record.get("metadata") is not None else {}),
+                    "score": score,
+                })
+            matches.sort(key=lambda item: (-item["score"], item["id"]))
+            return matches[:top_k]
+
+    @classmethod
+    def _validate_record(cls, record: Any, dimension: int) -> None:
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"].strip():
+            raise ValueError("vector record requires a non-empty string id")
+        if not isinstance(record.get("text"), str) or not record["text"].strip():
+            raise ValueError("vector record requires non-empty text")
+        vector = record.get("vector")
+        if not isinstance(vector, list) or len(vector) != dimension or dimension <= 0:
+            raise ValueError(f"vector dimension must be {dimension}")
+        cls._norm(vector)
+
+    @staticmethod
+    def _norm(vector: list[float]) -> float:
+        if not vector or any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector):
+            raise ValueError("vector values must be finite numbers")
+        norm = math.hypot(*(float(value) for value in vector))
+        if not math.isfinite(norm) or norm == 0:
+            raise ValueError("vector norm must be greater than zero")
+        return norm
+
+    @staticmethod
+    def _clone_record(record: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps(record, ensure_ascii=False, allow_nan=False))
+
+    def _write_index(self, dimension: int, records: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        index = {"version": 1, "dimension": dimension, "records": [records[key] for key in sorted(records)]}
+        encoded = json.dumps(index, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".tel-vectors-", suffix=".tmp", dir=self.path.parent)
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(encoded)
+                output.flush()
+                os.fsync(output.fileno())
+            if os.name != "nt":
+                os.chmod(temporary, 0o600)
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def vector_retriever_tool(
+    store: Any,
+    embed: Callable[[str], Any],
+    *,
+    name: str = "search_knowledge",
+    description: str = "Search the connected vector store.",
+    top_k: int = 5,
+    metadata_filter: dict[str, str | int | float | bool | None] | None = None,
+) -> Tool:
+    """Connect a caller-provided embedding function to a vector store."""
+    async def search(query: str, limit: int) -> list[dict[str, Any]]:
+        vector = embed(query)
+        if inspect.isawaitable(vector):
+            vector = await vector
+        if isinstance(store, PostgresVectorStore):
+            return await asyncio.to_thread(store.search, vector, limit, metadata_filter)
+        return store.search(vector, limit, metadata_filter)
+
+    return retriever_tool(search, name=name, description=description, top_k=top_k)
+
+
 __all__ = [
-    "Agent", "AgentRunError", "FileMemoryStore", "Provider", "RunResult", "Skill", "Thread", "Tool",
+    "Agent", "AgentRunError", "FileMemoryStore", "FileVectorStore", "InMemoryProjectConversation", "PostgresProjectConversationStore", "PostgresVectorStore", "Provider", "ProviderFallback", "RunResult", "Skill", "Thread", "Tool",
     "WorkflowDefinition", "WorkflowWorker", "WorkflowCancellation",
-    "get_mcp_prompt", "load_skills", "read_mcp_resource", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp",
+    "get_mcp_prompt", "load_skills", "project_conversation_tools", "read_mcp_resource", "require_approval", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp", "vector_retriever_tool", "wasm_tool",
 ]

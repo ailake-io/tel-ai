@@ -3,9 +3,39 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/tel-ai/tel/core/providers"
 )
+
+func configuredProvider(config stdioProviderConfig) (providers.Provider, error) {
+	build := func(item stdioProviderConfig) (providers.Provider, error) {
+		apiKey := ""
+		if item.APIKeyEnv != "" {
+			apiKey = os.Getenv(item.APIKeyEnv)
+			if apiKey == "" {
+				return nil, fmt.Errorf("provider credential environment variable %q is empty", item.APIKeyEnv)
+			}
+		}
+		return newProvider(item, apiKey)
+	}
+	primary, err := build(config)
+	if err != nil {
+		return nil, err
+	}
+	backups := make([]providers.FallbackConfig, len(config.Fallbacks))
+	for index, fallback := range config.Fallbacks {
+		if len(fallback.Fallbacks) > 0 {
+			return nil, fmt.Errorf("nested provider fallbacks are not supported")
+		}
+		backups[index].Provider, err = build(fallback)
+		if err != nil {
+			return nil, fmt.Errorf("configure fallback provider %q: %w", fallback.Name, err)
+		}
+		backups[index].Model = fallback.Model
+	}
+	return providers.WithFallbackModels(primary, backups...)
+}
 
 func newProvider(config stdioProviderConfig, apiKey string) (providers.Provider, error) {
 	switch config.Type {

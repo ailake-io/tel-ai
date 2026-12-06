@@ -49,7 +49,7 @@ func testPostgresStore(t testing.TB) *PostgresStore {
 		admin.Close()
 		t.Fatal(err)
 	}
-	config.RuntimeParams["search_path"] = schema
+	config.RuntimeParams["search_path"] = schema + ",public"
 	db := stdlib.OpenDB(*config)
 	db.SetMaxOpenConns(16)
 	store, err := NewPostgresStore(db)
@@ -129,6 +129,101 @@ func TestPostgresWorkersDrainQueueConcurrently(t *testing.T) {
 	}
 	if succeeded != jobs {
 		t.Fatalf("succeeded runs=%d, want %d", succeeded, jobs)
+	}
+}
+
+func TestPostgresConversationAndPgvectorAdapters(t *testing.T) {
+	store := testPostgresStore(t)
+	ctx := context.Background()
+	room, err := NewPostgresProjectConversationStore(store.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := room.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := room.Send(ctx, "planner", "reviewer", "inspect record A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := room.Send(ctx, "planner", "", "broadcast"); err != nil {
+		t.Fatal(err)
+	}
+	reviewerMessages, err := room.Read(ctx, "reviewer", 0, 50)
+	if err != nil || len(reviewerMessages) != 2 {
+		t.Fatalf("reviewer should see direct and broadcast messages: messages=%v err=%v", reviewerMessages, err)
+	}
+	otherMessages, err := room.Read(ctx, "other", 0, 50)
+	if err != nil || len(otherMessages) != 1 || otherMessages[0].Content != "broadcast" {
+		t.Fatalf("unrelated agent should only see broadcasts: messages=%v err=%v", otherMessages, err)
+	}
+	separateRoom, err := NewPostgresProjectConversationStore(store.DB, "other-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := separateRoom.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if messages, err := separateRoom.Read(ctx, "reviewer", 0, 50); err != nil || len(messages) != 0 {
+		t.Fatalf("messages must not cross project rooms: messages=%v err=%v", messages, err)
+	}
+
+	vectors, err := NewPostgresVectorStore(store.DB, "tel_test_vectors", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vectors.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := vectors.Upsert(ctx, []VectorRecord{
+		{ID: "shipping", Text: "Shipping policy", Vector: []float64{1, 0}, Metadata: map[string]any{"kind": "policy", "active": true}},
+		{ID: "billing", Text: "Billing note", Vector: []float64{0, 1}, Metadata: map[string]any{"kind": "note", "active": true}},
+		{ID: "generic", Text: "Unclassified note", Vector: []float64{0.8, 0.2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := vectors.SearchVectorFiltered(ctx, []float64{1, 0}, 5, VectorMetadataFilter{"kind": "policy"})
+	if err != nil || len(matches) != 1 || matches[0].Document.ID != "shipping" || matches[0].Score < 0.99 {
+		t.Fatalf("pgvector search did not rank/filter records: matches=%v err=%v", matches, err)
+	}
+	if err := vectors.Delete(ctx, []string{"shipping"}); err != nil {
+		t.Fatal(err)
+	}
+	matches, err = vectors.SearchVector(ctx, []float64{1, 0}, 5)
+	if err != nil || len(matches) != 2 || matches[0].Document.ID != "generic" || matches[1].Document.ID != "billing" {
+		t.Fatalf("pgvector delete failed: matches=%v err=%v", matches, err)
+	}
+}
+
+func TestPostgresVectorStoreDimensionIndexes(t *testing.T) {
+	store := testPostgresStore(t)
+	ctx := context.Background()
+	for _, dimension := range []int{2001, 4001} {
+		t.Run(fmt.Sprintf("dimension_%d", dimension), func(t *testing.T) {
+			vectors, err := NewPostgresVectorStore(store.DB, fmt.Sprintf("tel_test_vectors_%d", dimension), dimension)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := vectors.EnsureSchema(ctx); err != nil {
+				t.Fatalf("create schema and dimension-aware HNSW index: %v", err)
+			}
+			query := make([]float64, dimension)
+			query[0] = 1
+			other := make([]float64, dimension)
+			other[1] = 1
+			if err := vectors.Upsert(ctx, []VectorRecord{
+				{ID: "closest", Text: "closest", Vector: query},
+				{ID: "other", Text: "other", Vector: other},
+			}); err != nil {
+				t.Fatalf("insert dimension-aware vectors: %v", err)
+			}
+			matches, err := vectors.SearchVector(ctx, query, 1)
+			if err != nil {
+				t.Fatalf("search using dimension-aware index path: %v", err)
+			}
+			if len(matches) != 1 || matches[0].Document.ID != "closest" {
+				t.Fatalf("dimension-aware search returned wrong result: %+v", matches)
+			}
+		})
 	}
 }
 

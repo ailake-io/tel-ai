@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -22,9 +22,21 @@ export interface ProviderConfig {
     tool_calling: boolean;
     structured_output: boolean;
   };
+  fallbacks?: ProviderFallbackConfig[];
+}
+
+export interface ProviderFallbackConfig {
+  provider: ProviderConfig;
+  model?: string;
 }
 
 export const Provider = {
+  withFallbacks(primary: ProviderConfig, ...fallbacks: Array<ProviderConfig | ProviderFallbackConfig>): ProviderConfig {
+    if (!fallbacks.length) return primary;
+    const normalized = fallbacks.map((fallback) => 'provider' in fallback ? fallback : { provider: fallback });
+    if (normalized.some((fallback) => fallback.provider.fallbacks?.length)) throw new Error('nested provider fallbacks are not supported');
+    return { ...primary, fallbacks: [...(primary.fallbacks ?? []), ...normalized] };
+  },
   openAICompatible(config: {
     baseURL: string;
     name?: string;
@@ -260,10 +272,61 @@ export interface ToolDefinition<TInput extends z.ZodType = z.ZodType> {
   input: TInput;
   execute(input: z.infer<TInput>): unknown | Promise<unknown>;
   subagent?: Agent;
+  sandboxModule?: Uint8Array;
+  sandboxConfig?: {
+    timeout_millis: number;
+    memory_pages: number;
+    max_input_bytes: number;
+    max_output_bytes: number;
+  };
+  requiresApproval?: boolean;
 }
 
 export function tool<TInput extends z.ZodType>(definition: ToolDefinition<TInput>): ToolDefinition<TInput> {
   return definition;
+}
+
+export function requireApproval<TInput extends z.ZodType>(definition: ToolDefinition<TInput>): ToolDefinition<TInput> {
+  return { ...definition, requiresApproval: true };
+}
+
+export function wasmTool<TInput extends z.ZodType>(options: {
+  name: string;
+  description: string;
+  input: TInput;
+  modulePath: string;
+  timeout?: number;
+  memoryPages?: number;
+  maxInputBytes?: number;
+  maxOutputBytes?: number;
+}): ToolDefinition<TInput> {
+  const timeout = options.timeout ?? 5;
+  const memoryPages = options.memoryPages ?? 64;
+  const maxInputBytes = options.maxInputBytes ?? 1 << 20;
+  const maxOutputBytes = options.maxOutputBytes ?? 1 << 20;
+  if (!options.name.trim() || !options.description.trim()) throw new Error('WASM tool requires name and description');
+  if (!Number.isFinite(timeout) || timeout < 0.001 || timeout > 60 || !Number.isInteger(memoryPages) || memoryPages < 1 || memoryPages > 1024) {
+    throw new Error('WASM timeout must be 1ms..60s and memoryPages 1..1024');
+  }
+  if (!Number.isInteger(maxInputBytes) || maxInputBytes < 1 || maxInputBytes > 1 << 20 ||
+      !Number.isInteger(maxOutputBytes) || maxOutputBytes < 1 || maxOutputBytes > 1 << 20) {
+    throw new Error('WASM input and output limits must be 1..1048576 bytes');
+  }
+  const module = readFileSync(resolve(options.modulePath));
+  if (!module.length || module.length > 16 << 20) throw new Error('WASM module must be between 1 byte and 16 MiB');
+  return {
+    name: options.name,
+    description: options.description,
+    input: options.input,
+    execute: () => { throw new Error('sandboxed tools must be executed by the tel Engine'); },
+    sandboxModule: new Uint8Array(module),
+    sandboxConfig: {
+      timeout_millis: Math.max(1, Math.trunc(timeout * 1000)),
+      memory_pages: memoryPages,
+      max_input_bytes: maxInputBytes,
+      max_output_bytes: maxOutputBytes,
+    },
+  };
 }
 
 export interface RunResult<TOutput> {
@@ -284,6 +347,125 @@ export class AgentRunError extends Error {
 export interface ConversationMessage {
   role: 'user' | 'assistant';
   content: string;
+}
+
+export interface ProjectMessage {
+  id: number;
+  sender: string;
+  recipient?: string;
+  content: string;
+  created_at: string;
+}
+
+/** Thread-safe project room for agents hosted by the same Node.js process. */
+export interface ProjectConversationStore {
+  send(sender: string, content: string, recipient?: string): ProjectMessage | Promise<ProjectMessage>;
+  read(reader: string, afterId?: number, limit?: number): ProjectMessage[] | Promise<ProjectMessage[]>;
+}
+
+export interface PostgresQueryResult<Row = Record<string, unknown>> { rows: Row[]; rowCount?: number | null; }
+/** Minimal interface implemented by node-postgres Pool and Client. */
+export interface PostgresQueryClient {
+  query<Row = Record<string, unknown>>(text: string, values?: unknown[]): Promise<PostgresQueryResult<Row>>;
+}
+
+function quotePostgresIdentifier(value: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value)) throw new Error('table must be a simple SQL identifier of at most 63 characters');
+  return `"${value}"`;
+}
+
+export class InMemoryProjectConversation implements ProjectConversationStore {
+  private nextId = 0;
+  private messages: ProjectMessage[] = [];
+
+  constructor(private readonly maxMessages = 10000) {
+    if (!Number.isInteger(maxMessages) || maxMessages < 1) throw new Error('maxMessages must be a positive integer');
+  }
+
+  send(sender: string, content: string, recipient?: string): ProjectMessage {
+    if (!sender.trim() || !content.trim() || Buffer.byteLength(content, 'utf8') > 64 * 1024) {
+      throw new Error('project message requires a sender and content up to 64 KiB');
+    }
+    const message: ProjectMessage = {
+      id: ++this.nextId, sender, content, created_at: new Date().toISOString(),
+      ...(recipient ? { recipient } : {}),
+    };
+    this.messages.push(message);
+    this.messages = this.messages.slice(-this.maxMessages);
+    return { ...message };
+  }
+
+  read(reader: string, afterId = 0, limit = 50): ProjectMessage[] {
+    if (!reader.trim()) throw new Error('reader agent ID is required');
+    if (!Number.isInteger(afterId) || afterId < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error('afterId must be non-negative and limit must be between 1 and 100');
+    }
+    return this.messages.filter((message) => message.id > afterId &&
+      (!message.recipient || message.recipient === reader || message.sender === reader))
+      .slice(0, limit).map((message) => ({ ...message }));
+  }
+}
+
+/** PostgreSQL-backed room; pass a node-postgres Pool or Client. */
+export class PostgresProjectConversationStore implements ProjectConversationStore {
+  private readonly table: string;
+  constructor(private readonly db: PostgresQueryClient, table = 'tel_project_messages', readonly roomId = 'default') {
+    this.table = quotePostgresIdentifier(table);
+    if (!roomId.trim()) throw new Error('project room ID is required');
+  }
+
+  async ensureSchema(): Promise<void> {
+    await this.db.query(`CREATE TABLE IF NOT EXISTS ${this.table} (
+      id bigserial PRIMARY KEY, room_id text NOT NULL DEFAULT 'default', sender text NOT NULL, recipient text,
+      content text NOT NULL CHECK (octet_length(content) <= 65536), created_at timestamptz NOT NULL DEFAULT now())`);
+    await this.db.query(`ALTER TABLE ${this.table} ADD COLUMN IF NOT EXISTS room_id text NOT NULL DEFAULT 'default'`);
+    const digest = createHash('sha256').update(this.table).digest('hex').slice(0, 10);
+    const index = `tel_msg_${digest}_room_recipient_idx`;
+    await this.db.query(`CREATE INDEX IF NOT EXISTS ${quotePostgresIdentifier(index)} ON ${this.table}(room_id, recipient, id)`);
+  }
+
+  async send(sender: string, content: string, recipient?: string): Promise<ProjectMessage> {
+    if (!sender.trim() || !content.trim() || Buffer.byteLength(content, 'utf8') > 64 * 1024) {
+      throw new Error('project message requires a sender and content up to 64 KiB');
+    }
+    const result = await this.db.query<ProjectMessage>(
+      `WITH room_lock AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtextextended($1, 0))) INSERT INTO ${this.table}(room_id, sender, recipient, content) SELECT $1, $2, $3, $4 FROM room_lock RETURNING id, sender, recipient, content, created_at`,
+      [this.roomId, sender, recipient?.trim() ? recipient : null, content],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error('PostgreSQL did not return the inserted project message');
+    return { ...row, id: Number(row.id), created_at: new Date(row.created_at).toISOString() };
+  }
+
+  async read(reader: string, afterId = 0, limit = 50): Promise<ProjectMessage[]> {
+    if (!reader.trim()) throw new Error('reader agent ID is required');
+    if (!Number.isInteger(afterId) || afterId < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error('afterId must be non-negative and limit must be between 1 and 100');
+    }
+    const result = await this.db.query<ProjectMessage>(
+      `SELECT id, sender, recipient, content, created_at FROM ${this.table} WHERE room_id = $1 AND id > $2 AND (recipient IS NULL OR recipient = $3 OR sender = $3) ORDER BY id LIMIT $4`,
+      [this.roomId, afterId, reader, limit],
+    );
+    return result.rows.map((row) => ({ ...row, id: Number(row.id), created_at: new Date(row.created_at).toISOString() }));
+  }
+}
+
+export function projectConversationTools(room: ProjectConversationStore, agentId: string): ToolDefinition[] {
+  if (!agentId.trim()) throw new Error('agentId is required');
+  return [
+    {
+      name: 'send_project_message',
+      description: 'Send a message to one agent or broadcast to the project room.',
+      input: z.object({ recipient: z.string().optional(), content: z.string().min(1) }),
+      execute: async ({ recipient, content }: { recipient?: string; content: string }) => room.send(agentId, content, recipient),
+    },
+    {
+      name: 'read_project_conversation',
+      description: 'Read project-room messages visible to this agent.',
+      input: z.object({ after_id: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(100).optional() }),
+      execute: async ({ after_id, limit }: { after_id?: number; limit?: number }) => room.read(agentId, after_id ?? 0, limit ?? 50),
+    },
+  ];
 }
 
 export class FileMemoryStore {
@@ -532,6 +714,7 @@ export interface AgentConfig<TOutput extends z.ZodType = z.ZodType> {
   maxRetries?: number;
   retryInitialBackoff?: number;
   retryMaxBackoff?: number;
+  approveTool?: (request: { tool: string; arguments: Record<string, unknown>; callId: string }) => boolean | Promise<boolean>;
 }
 
 interface ToolCallEvent {
@@ -543,6 +726,7 @@ interface ToolCallEvent {
   max_delegation_depth?: number;
   remaining_steps?: number;
   remaining_output_tokens?: number;
+  requires_approval?: boolean;
 }
 
 interface EngineResult {
@@ -662,12 +846,18 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
         location: provider.location,
         api_version: provider.apiVersion,
         capabilities: provider.capabilities,
+        fallbacks: provider.fallbacks?.map(({ provider: fallback, model }) => ({
+          ...(({ fallbacks: _nested, ...flat }) => flat)(fallback), model,
+        })),
       },
       tools: (this.config.tools ?? []).map((item) => ({
         name: item.name,
         description: item.description,
         input_schema: z.toJSONSchema(item.input),
         delegates: item.subagent !== undefined,
+        requires_approval: item.requiresApproval,
+        sandbox_module: item.sandboxModule ? Buffer.from(item.sandboxModule).toString('base64') : undefined,
+        sandbox: item.sandboxConfig,
       })),
     };
 
@@ -746,9 +936,16 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
     const stdin = child.stdin;
     if (!stdin) throw new Error('tel engine input stream is closed');
     const selected = tools.get(event.tool);
+    let approved = false;
     try {
       if (!selected) throw new Error(`tool ${event.tool} is not registered`);
       const parsed = selected.input.parse(event.arguments);
+      if (selected.requiresApproval || event.requires_approval) {
+        if (!this.config.approveTool) throw new Error(`tool ${selected.name} requires approval but no approveTool callback is configured`);
+        const allowed = await this.config.approveTool({ tool: selected.name, arguments: parsed as Record<string, unknown>, callId: event.call_id });
+        if (allowed !== true) throw new Error(`tool ${selected.name} was denied`);
+        approved = true;
+      }
       if (selected.subagent) {
         const depth = event.delegation_depth ?? 0;
         const maximum = event.max_delegation_depth ?? this.config.maxDelegationDepth ?? 0;
@@ -769,15 +966,17 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
           output: { output: child.output, trace_id: child.traceId },
           delegated: true, steps: child.steps,
           usage: { input_tokens: child.usage.inputTokens, output_tokens: child.usage.outputTokens },
+          ...(approved ? { approved: true } : {}),
         });
         return;
       }
       const output = await selected.execute(parsed as never);
-      await writeLine(stdin, { type: 'tool.result', call_id: event.call_id, output });
+      await writeLine(stdin, { type: 'tool.result', call_id: event.call_id, output, ...(approved ? { approved: true } : {}) });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await writeLine(stdin, {
         type: 'tool.result', call_id: event.call_id, error: message,
+        ...(approved ? { approved: true } : {}),
         ...(selected?.subagent ? {
           delegated: true,
           steps: event.remaining_steps ?? 0,
@@ -810,6 +1009,233 @@ export function retrieverTool(
     input: z.object({ query: z.string() }),
     execute: ({ query }: { query: string }) => search(query, topK),
   };
+}
+
+export interface VectorRecord {
+  id: string;
+  text: string;
+  vector: number[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface VectorMatch extends Omit<VectorRecord, 'vector'> {
+  score: number;
+}
+
+export interface VectorSearchStore {
+  upsert(records: VectorRecord[]): void | Promise<void>;
+  delete(ids: string[]): void | Promise<void>;
+  search(vector: number[], topK?: number, metadataFilter?: Record<string, string | number | boolean | null>): VectorMatch[] | Promise<VectorMatch[]>;
+}
+
+interface VectorIndexFile {
+  version: 1;
+  dimension: number;
+  records: VectorRecord[];
+}
+
+/** Local single-process vector index with exact cosine search. */
+export class FileVectorStore {
+  private records = new Map<string, VectorRecord>();
+  private dimension = 0;
+
+  constructor(readonly path: string) {
+    if (!existsSync(path)) return;
+    let index: VectorIndexFile;
+    try { index = JSON.parse(readFileSync(path, 'utf8')) as VectorIndexFile; }
+    catch (error) { throw new Error(`could not read vector index: ${String(error)}`); }
+    if (index.version !== 1 || !Array.isArray(index.records) || !Number.isInteger(index.dimension) ||
+        index.dimension < 0 || (index.dimension === 0 && index.records.length > 0)) {
+      throw new Error('unsupported or invalid vector index');
+    }
+    this.dimension = index.dimension;
+    for (const record of index.records) {
+      this.validateRecord(record, this.dimension);
+      if (this.records.has(record.id)) throw new Error(`duplicate vector record id ${record.id}`);
+      this.records.set(record.id, this.cloneRecord(record));
+    }
+  }
+
+  upsert(records: VectorRecord[]): void {
+    if (!records.length) return;
+    const dimension = this.dimension || records[0].vector.length;
+    const seen = new Set<string>();
+    for (const record of records) {
+      this.validateRecord(record, dimension);
+      if (seen.has(record.id)) throw new Error(`duplicate vector record id ${record.id} in upsert`);
+      seen.add(record.id);
+    }
+    const updated = new Map(this.records);
+    for (const record of records) updated.set(record.id, this.cloneRecord(record));
+    this.writeIndex(dimension, updated);
+    this.records = updated;
+    this.dimension = dimension;
+  }
+
+  delete(ids: string[]): void {
+    if (!this.dimension && !this.records.size) return;
+    const updated = new Map(this.records);
+    for (const id of ids) updated.delete(id);
+    this.writeIndex(this.dimension, updated);
+    this.records = updated;
+  }
+
+  search(
+    vector: number[], topK = 5,
+    metadataFilter?: Record<string, string | number | boolean | null>,
+  ): VectorMatch[] {
+    if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error('topK must be between 1 and 100');
+    const queryNorm = this.norm(vector);
+    if (!this.dimension || vector.length !== this.dimension) {
+      throw new Error(`query vector dimension ${vector.length} does not match index dimension ${this.dimension}`);
+    }
+    return [...this.records.values()].filter((record) => !metadataFilter ||
+      Object.entries(metadataFilter).every(([key, expected]) => record.metadata?.[key] === expected)).map((record) => {
+      const score = record.vector.reduce((sum, value, index) => sum + vector[index] * value, 0) /
+        (queryNorm * this.norm(record.vector));
+      return {
+        id: record.id, text: record.text,
+        ...(record.metadata ? { metadata: record.metadata } : {}),
+        score,
+      };
+    }).sort((left, right) => right.score - left.score || left.id.localeCompare(right.id)).slice(0, topK);
+  }
+
+  private validateRecord(record: VectorRecord, dimension: number): void {
+    if (!record || typeof record.id !== 'string' || !record.id.trim() || typeof record.text !== 'string' || !record.text.trim()) {
+      throw new Error('vector record requires a non-empty id and text');
+    }
+    if (!Array.isArray(record.vector) || !dimension || record.vector.length !== dimension) {
+      throw new Error(`vector dimension must be ${dimension}`);
+    }
+    this.norm(record.vector);
+  }
+
+  private norm(vector: number[]): number {
+    if (!vector.length || vector.some((value) => !Number.isFinite(value))) throw new Error('vector values must be finite numbers');
+    const norm = Math.hypot(...vector);
+    if (!Number.isFinite(norm) || !norm) throw new Error('vector norm must be finite and greater than zero');
+    return norm;
+  }
+
+  private cloneRecord(record: VectorRecord): VectorRecord {
+    return JSON.parse(JSON.stringify(record)) as VectorRecord;
+  }
+
+  private writeIndex(dimension: number, records: Map<string, VectorRecord>): void {
+    const directory = dirname(resolve(this.path));
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const index: VectorIndexFile = {
+      version: 1,
+      dimension,
+      records: [...records.keys()].sort().map((id) => records.get(id)!),
+    };
+    const temporary = join(directory, `.tel-vectors-${randomUUID()}.tmp`);
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(index));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try { renameSync(temporary, resolve(this.path)); }
+    finally { try { unlinkSync(temporary); } catch { /* rename consumed the temporary path */ } }
+  }
+}
+
+/** pgvector-backed vector store compatible with node-postgres Pool and Client. */
+export class PostgresVectorStore implements VectorSearchStore {
+  private readonly table: string;
+  constructor(private readonly db: PostgresQueryClient, readonly dimension: number, table = 'tel_vectors') {
+    this.table = quotePostgresIdentifier(table);
+    if (!Number.isInteger(dimension) || dimension < 1 || dimension > 16000) throw new Error('vector dimension must be between 1 and 16000');
+  }
+
+  async ensureSchema(): Promise<void> {
+    await this.db.query('CREATE EXTENSION IF NOT EXISTS vector');
+    await this.db.query(`CREATE TABLE IF NOT EXISTS ${this.table} (
+      id text PRIMARY KEY, text_content text NOT NULL, embedding vector(${this.dimension}) NOT NULL,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb)`);
+    const index = `tel_hnsw_${createHash('sha256').update(`${this.table.slice(1, -1)}:${this.dimension}`).digest('hex').slice(0, 16)}`;
+    if (this.dimension <= 2000) {
+      await this.db.query(`CREATE INDEX IF NOT EXISTS "${index}" ON ${this.table} USING hnsw (embedding vector_cosine_ops)`);
+    } else if (this.dimension <= 4000) {
+      await this.db.query(`CREATE INDEX IF NOT EXISTS "${index}" ON ${this.table} USING hnsw ((embedding::halfvec(${this.dimension})) halfvec_cosine_ops)`);
+    } else {
+      await this.db.query(`CREATE INDEX IF NOT EXISTS "${index}" ON ${this.table} USING hnsw ((binary_quantize(embedding)::bit(${this.dimension})) bit_hamming_ops)`);
+    }
+  }
+
+  async upsert(records: VectorRecord[]): Promise<void> {
+    const seen = new Set<string>();
+    for (const record of records) {
+      this.validateRecord(record);
+      if (seen.has(record.id)) throw new Error(`duplicate vector record id ${record.id} in upsert`);
+      seen.add(record.id);
+    }
+    for (const record of records) await this.db.query(
+      `INSERT INTO ${this.table}(id, text_content, embedding, metadata) VALUES ($1, $2, $3::vector, $4::jsonb) ON CONFLICT(id) DO UPDATE SET text_content=EXCLUDED.text_content, embedding=EXCLUDED.embedding, metadata=EXCLUDED.metadata`,
+      [record.id, record.text, this.vectorLiteral(record.vector), JSON.stringify(record.metadata ?? {})],
+    );
+  }
+
+  async delete(ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    await this.db.query(`DELETE FROM ${this.table} WHERE id = ANY($1::text[])`, [ids]);
+  }
+
+  async search(vector: number[], topK = 5, metadataFilter?: Record<string, string | number | boolean | null>): Promise<VectorMatch[]> {
+    this.validateVector(vector);
+    if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error('topK must be between 1 and 100');
+    const literal = this.vectorLiteral(vector);
+    let query: string;
+    let values: unknown[];
+    if (this.dimension <= 2000) {
+      query = `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM ${this.table} WHERE metadata @> $2::jsonb ORDER BY embedding <=> $1::vector LIMIT $3`;
+      values = [literal, JSON.stringify(metadataFilter ?? {}), topK];
+    } else if (this.dimension <= 4000) {
+      query = `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM ${this.table} WHERE metadata @> $2::jsonb ORDER BY embedding::halfvec(${this.dimension}) <=> $1::halfvec(${this.dimension}) LIMIT $3`;
+      values = [literal, JSON.stringify(metadataFilter ?? {}), topK];
+    } else {
+      const candidateLimit = Math.min(topK * 10, 1000);
+      query = `SELECT id, text_content AS text, metadata, 1 - (embedding <=> $1::vector) AS score FROM (
+        SELECT id, text_content, metadata, embedding FROM ${this.table} WHERE metadata @> $2::jsonb
+        ORDER BY binary_quantize(embedding)::bit(${this.dimension}) <~> binary_quantize($1::vector)::bit(${this.dimension}) LIMIT $3
+      ) AS candidates ORDER BY embedding <=> $1::vector LIMIT $4`;
+      values = [literal, JSON.stringify(metadataFilter ?? {}), candidateLimit, topK];
+    }
+    const result = await this.db.query<VectorMatch>(query, values);
+    return result.rows.map((row) => ({ ...row, ...(row.metadata && typeof row.metadata === 'string' ? { metadata: JSON.parse(row.metadata) as VectorRecord['metadata'] } : {}) }));
+  }
+
+  private validateRecord(record: VectorRecord): void {
+    if (!record.id.trim() || !record.text.trim()) throw new Error('vector record requires a non-empty id and text');
+    if (record.metadata !== undefined && (!record.metadata || typeof record.metadata !== 'object' || Array.isArray(record.metadata))) {
+      throw new Error('vector record metadata must be an object');
+    }
+    this.validateVector(record.vector);
+  }
+
+  private validateVector(vector: number[]): void {
+    if (!Array.isArray(vector) || vector.length !== this.dimension || vector.some((value) => !Number.isFinite(value))) {
+      throw new Error(`vector dimension must be ${this.dimension} and values must be finite`);
+    }
+    if (Math.hypot(...vector) === 0) throw new Error('vector norm must be greater than zero');
+  }
+
+  private vectorLiteral(vector: number[]): string { return `[${vector.join(',')}]`; }
+}
+
+export function vectorRetrieverTool(
+  store: VectorSearchStore,
+  embed: (query: string) => number[] | Promise<number[]>,
+  options: {
+    name?: string; description?: string; topK?: number;
+    metadataFilter?: Record<string, string | number | boolean | null>;
+  } = {},
+): ToolDefinition<z.ZodObject> {
+  const topK = options.topK ?? 5;
+  return retrieverTool(async (query) => await store.search(await embed(query), topK, options.metadataFilter), { ...options, topK });
 }
 
 export interface MCPClientLike {

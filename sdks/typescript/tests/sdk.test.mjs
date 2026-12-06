@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { Agent, FileMemoryStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, readMCPResource, retrieverTool, subagentTool, tool, toolsFromMCP } from '../dist/index.js';
+import { Agent, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, PostgresProjectConversationStore, PostgresVectorStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, projectConversationTools, readMCPResource, requireApproval, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -42,6 +43,138 @@ test('Agent validates positive runtime limits', () => {
   assert.equal(Provider.deepseek().capabilities.structured_output, false);
   assert.equal(Provider.bedrock().capabilities.streaming, true);
   assert.equal(Provider.vertex({ project: 'project' }).capabilities.streaming, true);
+  const withFallback = Provider.withFallbacks(
+    Provider.openAICompatible({ baseURL: 'http://primary/v1' }),
+    { provider: Provider.openRouter(), model: 'openrouter/model-id' },
+  );
+  assert.equal(withFallback.fallbacks?.[0].provider.name, 'openrouter');
+  assert.equal(withFallback.fallbacks?.[0].model, 'openrouter/model-id');
+});
+
+test('project conversation tools let agents exchange direct messages', async () => {
+  const room = new InMemoryProjectConversation();
+  const workerTools = projectConversationTools(room, 'worker');
+  const reviewerTools = projectConversationTools(room, 'reviewer');
+  await workerTools[0].execute(workerTools[0].input.parse({ recipient: 'reviewer', content: 'Parser is ready for review.' }));
+  const received = await reviewerTools[1].execute(reviewerTools[1].input.parse({}));
+  assert.equal(received[0].sender, 'worker');
+  assert.equal(received[0].content, 'Parser is ready for review.');
+  assert.deepEqual(room.read('other'), []);
+  const protectedTool = requireApproval(tool({ name: 'delete_file', description: 'Delete a file.', input: z.object({ path: z.string() }), execute: () => true }));
+  assert.equal(protectedTool.requiresApproval, true);
+});
+
+test('project conversation bounds in-memory message retention', () => {
+  const room = new InMemoryProjectConversation(2);
+  room.send('agent', 'one');
+  room.send('agent', 'two');
+  room.send('agent', 'three');
+  assert.deepEqual(room.read('agent').map(({ id }) => id), [2, 3]);
+});
+
+test('PostgreSQL conversation and pgvector adapters use a supplied query client', async () => {
+  const queries = [];
+  const db = {
+    async query(text, values = []) {
+      queries.push({ text, values });
+      if (text.includes('INSERT INTO "tel_project_messages"')) return { rows: [{ id: '3', sender: 'planner', recipient: 'reviewer', content: 'check this', created_at: new Date('2026-01-01T00:00:00Z') }] };
+      if (text.startsWith('SELECT id, sender, recipient')) return { rows: [{ id: '3', sender: 'planner', recipient: 'reviewer', content: 'check this', created_at: new Date('2026-01-01T00:00:00Z') }] };
+      if (text.startsWith('SELECT id, text_content')) return { rows: [{ id: 'doc', text: 'note', metadata: { kind: 'note' }, score: 0.99 }] };
+      return { rows: [] };
+    },
+  };
+  const room = new PostgresProjectConversationStore(db);
+  await room.ensureSchema();
+  assert.equal((await room.send('planner', 'check this', 'reviewer')).id, 3);
+  assert.equal((await room.read('reviewer'))[0].content, 'check this');
+
+  const store = new PostgresVectorStore(db, 2);
+  await store.ensureSchema();
+  await store.upsert([{ id: 'doc', text: 'note', vector: [1, 0], metadata: { kind: 'note' } }]);
+  assert.equal((await store.search([1, 0], 5, { kind: 'note' }))[0].id, 'doc');
+  assert.ok(queries.some(({ text }) => text.includes('CREATE EXTENSION IF NOT EXISTS vector')));
+  assert.ok(queries.some(({ text }) => text.includes('<=>') && text.includes('@>')));
+  assert.ok(queries.some(({ text }) => text.includes('USING hnsw (embedding vector_cosine_ops)')));
+  const half = new PostgresVectorStore(db, 2001);
+  await half.ensureSchema();
+  await half.search([1, ...Array(2000).fill(0)]);
+  assert.ok(queries.some(({ text }) => text.includes('embedding::halfvec(2001)')));
+  const binary = new PostgresVectorStore(db, 4001);
+  await binary.ensureSchema();
+  await binary.search([1, ...Array(4000).fill(0)]);
+  assert.ok(queries.some(({ text }) => text.includes('binary_quantize(embedding)::bit(4001)')));
+  assert.ok(queries.some(({ text }) => text.includes('binary_quantize($1::vector)::bit(4001)')));
+  assert.throws(() => new PostgresVectorStore(db, 2, 'vectors;DROP TABLE users'));
+});
+
+test('PostgreSQL adapters work against a pgvector database', { skip: !process.env.TEL_TEST_DATABASE_URL }, async () => {
+  const { Pool } = await import('pg');
+  const pool = new Pool({ connectionString: process.env.TEL_TEST_DATABASE_URL });
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
+  const messageTable = `ts_messages_${suffix}`;
+  const vectorTable = `ts_vectors_${suffix}`;
+  const halfTable = `ts_half_${suffix}`;
+  const binaryTable = `ts_binary_${suffix}`;
+  try {
+    const room = new PostgresProjectConversationStore(pool, messageTable);
+    await room.ensureSchema();
+    await room.send('planner', 'review', 'reviewer');
+    await room.send('planner', 'broadcast');
+    assert.deepEqual((await room.read('reviewer')).map((message) => message.content), ['review', 'broadcast']);
+    assert.deepEqual((await room.read('other')).map((message) => message.content), ['broadcast']);
+    const otherRoom = new PostgresProjectConversationStore(pool, messageTable, 'another-project');
+    assert.deepEqual(await otherRoom.read('reviewer'), []);
+
+    const store = new PostgresVectorStore(pool, 2, vectorTable);
+    await store.ensureSchema();
+    await store.upsert([
+      { id: 'policy', text: 'policy', vector: [1, 0], metadata: { kind: 'policy' } },
+      { id: 'note', text: 'note', vector: [0, 1], metadata: { kind: 'note' } },
+      { id: 'generic', text: 'generic', vector: [0.8, 0.2] },
+    ]);
+    assert.deepEqual((await store.search([1, 0], 5, { kind: 'policy' })).map(({ id }) => id), ['policy']);
+    await store.delete(['policy']);
+    assert.deepEqual((await store.search([1, 0])).map(({ id }) => id), ['generic', 'note']);
+
+    for (const [dimension, table] of [[2001, halfTable], [4001, binaryTable]]) {
+      const highDimension = new PostgresVectorStore(pool, dimension, table);
+      await highDimension.ensureSchema();
+      const closest = [1, ...Array(dimension - 1).fill(0)];
+      const other = [0, 1, ...Array(dimension - 2).fill(0)];
+      await highDimension.upsert([
+        { id: 'closest', text: 'closest', vector: closest },
+        { id: 'other', text: 'other', vector: other },
+      ]);
+      assert.equal((await highDimension.search(closest, 1))[0].id, 'closest');
+    }
+  } finally {
+    await pool.query(`DROP TABLE IF EXISTS "${messageTable}"`);
+    await pool.query(`DROP TABLE IF EXISTS "${vectorTable}"`);
+    await pool.query(`DROP TABLE IF EXISTS "${halfTable}"`);
+    await pool.query(`DROP TABLE IF EXISTS "${binaryTable}"`);
+    await pool.end();
+  }
+});
+
+test('approval callback gates protected TypeScript tools', async () => {
+  let calls = 0;
+  const protectedTool = requireApproval(tool({
+    name: 'change_setting', description: 'Change a setting.', input: z.object({ value: z.string() }),
+    execute: ({ value }) => { calls++; return { saved: value }; },
+  }));
+  const event = { type: 'tool.call', call_id: 'call-1', tool: 'change_setting', arguments: { value: 'new' }, requires_approval: true };
+  const invoke = async (allowed) => {
+    const writes = [];
+    const child = { stdin: { write(data, callback) { writes.push(JSON.parse(data)); callback?.(); } } };
+    const agent = new Agent({ model: 'local', instructions: 'Review.', approveTool: () => allowed });
+    await agent.answerTool(child, event, new Map([[protectedTool.name, protectedTool]]), new AbortController().signal);
+    return writes[0];
+  };
+  const denied = await invoke(false);
+  const approved = await invoke(true);
+  assert.match(denied.error, /denied/);
+  assert.equal(approved.approved, true);
+  assert.equal(calls, 1);
 });
 
 test('durable workflow worker executes versioned steps and commits outputs', async () => {
@@ -241,4 +374,85 @@ test('retriever helper bounds result count', async () => {
   }, { topK: 3 });
   assert.deepEqual(await search.execute(search.input.parse({ query: 'budget' })), [{ text: 'relevant passage' }]);
   assert.deepEqual(calls, [['budget', 3]]);
+});
+
+test('file vector store persists records and ranks by cosine similarity', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const path = join(directory, 'vectors', 'index.json');
+    const store = new FileVectorStore(path);
+    store.upsert([
+      { id: 'guide', text: 'Closest guide', vector: [0.9, 0.1], metadata: { kind: 'guide' } },
+      { id: 'other', text: 'Other direction', vector: [0, 1] },
+    ]);
+    const result = new FileVectorStore(path).search([1, 0], 1);
+    assert.equal(result[0].id, 'guide');
+    assert.deepEqual(result[0].metadata, { kind: 'guide' });
+    store.delete(['guide']);
+    assert.equal(new FileVectorStore(path).search([1, 0], 1)[0].id, 'other');
+    assert.throws(() => store.upsert([{ id: 'bad', text: 'Bad dimension', vector: [1, 2, 3] }]));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('file vector store can delete from an empty index and reopen it', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const path = join(directory, 'index.json');
+    const store = new FileVectorStore(path);
+    store.upsert([{ id: 'one', text: 'one', vector: [1, 0] }]);
+    store.delete(['one']);
+    const reopened = new FileVectorStore(path);
+    assert.deepEqual(reopened.search([1, 0]), []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('file vector store filters metadata before ranking results', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const store = new FileVectorStore(join(directory, 'index.json'));
+    store.upsert([
+      { id: 'other', text: 'other tenant', vector: [1, 0], metadata: { tenant: 'other' } },
+      { id: 'target', text: 'target tenant', vector: [0.8, 0.2], metadata: { tenant: 'target', active: true } },
+    ]);
+    assert.deepEqual(store.search([1, 0], 5, { tenant: 'target', active: true }).map(({ id }) => id), ['target']);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('vector retriever embeds the query and searches the built-in store', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const store = new FileVectorStore(join(directory, 'index.json'));
+    store.upsert([{ id: 'one', text: 'matching text', vector: [1, 0] }]);
+    const retriever = vectorRetrieverTool(store, async () => [1, 0], { topK: 1 });
+    assert.equal((await retriever.execute({ query: 'match' }))[0].id, 'one');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('WASM tool loads a module and applies sandbox resource limits', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-wasm-'));
+  try {
+    const modulePath = join(directory, 'echo.wasm');
+    writeFileSync(modulePath, Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));
+    const sandboxed = wasmTool({
+      name: 'echo', description: 'Echo JSON input', input: z.object({ value: z.string() }),
+      modulePath, timeout: 2, memoryPages: 4,
+    });
+    assert.deepEqual(sandboxed.sandboxConfig, {
+      timeout_millis: 2000, memory_pages: 4, max_input_bytes: 1048576, max_output_bytes: 1048576,
+    });
+    assert.equal(Buffer.from(sandboxed.sandboxModule).toString('base64'), 'AGFzbQEAAAA=');
+    assert.throws(() => wasmTool({
+      name: 'bad', description: 'bad', input: z.object({}), modulePath, memoryPages: 1025,
+    }), /memoryPages/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

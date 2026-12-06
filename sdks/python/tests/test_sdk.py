@@ -3,13 +3,106 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
+from datetime import datetime, timezone
 from unittest.mock import patch
 from pathlib import Path
 
-from tel import Agent, AgentRunError, FileMemoryStore, Provider, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, read_mcp_resource, retriever_tool, subagent_tool, tool, tools_from_mcp
+from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, PostgresProjectConversationStore, PostgresVectorStore, Provider, ProviderFallback, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, project_conversation_tools, read_mcp_resource, require_approval, retriever_tool, subagent_tool, tool, tools_from_mcp, vector_retriever_tool, wasm_tool
 
 
 class SDKTests(unittest.TestCase):
+    def test_postgres_adapters_use_injected_psycopg_connection_factory(self):
+        class Connection:
+            statements = []
+            last_query = ""
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def execute(self, query, params=None):
+                self.statements.append((query, params))
+                Connection.last_query = query
+                class Cursor:
+                    def fetchone(self):
+                        return (1, "planner", "reviewer", "review this", datetime.now(timezone.utc))
+                    def fetchall(self):
+                        if "FROM \"tel_project_messages\"" in Connection.last_query:
+                            return [(1, "planner", "reviewer", "review this", datetime.now(timezone.utc))]
+                        return [("doc", "text", {"kind": "note"}, 0.99)]
+                return Cursor()
+
+        factory = lambda _dsn: Connection()
+        room = PostgresProjectConversationStore("postgres://test", connection_factory=factory)
+        room.ensure_schema()
+        self.assertEqual(room.send("planner", "review this", "reviewer")["id"], 1)
+        self.assertEqual(room.read("reviewer")[0]["content"], "review this")
+
+        vectors = PostgresVectorStore("postgres://test", 2, connection_factory=factory)
+        vectors.ensure_schema()
+        vectors.upsert([{"id": "doc", "text": "text", "vector": [1, 0], "metadata": {"kind": "note"}}])
+        result = vectors.search([1, 0], metadata_filter={"kind": "note"})
+        self.assertEqual(result[0]["document"]["id"], "doc")
+        self.assertTrue(any("CREATE EXTENSION IF NOT EXISTS vector" in query for query, _ in Connection.statements))
+        self.assertTrue(any("<=>" in query and "@>" in query for query, _ in Connection.statements))
+        self.assertTrue(any("USING hnsw (embedding vector_cosine_ops)" in query for query, _ in Connection.statements))
+        half = PostgresVectorStore("postgres://test", 2001, connection_factory=factory)
+        half.ensure_schema()
+        half.search([1.0] + [0.0] * 2000)
+        self.assertTrue(any("embedding::halfvec(2001)" in query for query, _ in Connection.statements))
+        binary = PostgresVectorStore("postgres://test", 4001, connection_factory=factory)
+        binary.ensure_schema()
+        binary.search([1.0] + [0.0] * 4000)
+        self.assertTrue(any("binary_quantize(embedding)::bit(4001)" in query for query, _ in Connection.statements))
+        self.assertTrue(any("binary_quantize(%s::vector)::bit(4001)" in query for query, _ in Connection.statements))
+
+    @unittest.skipUnless(os.environ.get("TEL_TEST_DATABASE_URL"), "TEL_TEST_DATABASE_URL is not set")
+    def test_postgres_adapters_against_pgvector_database(self):
+        import psycopg
+        dsn = os.environ["TEL_TEST_DATABASE_URL"]
+        suffix = uuid.uuid4().hex[:12]
+        message_table = f"py_messages_{suffix}"
+        vector_table = f"py_vectors_{suffix}"
+        half_table = f"py_half_{suffix}"
+        binary_table = f"py_binary_{suffix}"
+        room = PostgresProjectConversationStore(dsn, message_table)
+        store = PostgresVectorStore(dsn, 2, vector_table)
+        try:
+            room.ensure_schema()
+            room.send("planner", "review", "reviewer")
+            room.send("planner", "broadcast")
+            self.assertEqual([item["content"] for item in room.read("reviewer")], ["review", "broadcast"])
+            self.assertEqual([item["content"] for item in room.read("other")], ["broadcast"])
+            separate_room = PostgresProjectConversationStore(dsn, message_table, room_id="another-project")
+            self.assertEqual(separate_room.read("reviewer"), [])
+
+            store.ensure_schema()
+            store.upsert([
+                {"id": "policy", "text": "policy", "vector": [1, 0], "metadata": {"kind": "policy"}},
+                {"id": "note", "text": "note", "vector": [0, 1], "metadata": {"kind": "note"}},
+                {"id": "generic", "text": "generic", "vector": [0.8, 0.2]},
+            ])
+            hits = store.search([1, 0], metadata_filter={"kind": "policy"})
+            self.assertEqual([hit["document"]["id"] for hit in hits], ["policy"])
+            store.delete(["policy"])
+            self.assertEqual([hit["document"]["id"] for hit in store.search([1, 0])], ["generic", "note"])
+            for dimension, table in ((2001, half_table), (4001, binary_table)):
+                high_dimension = PostgresVectorStore(dsn, dimension, table)
+                high_dimension.ensure_schema()
+                closest = [1.0] + [0.0] * (dimension - 1)
+                other = [0.0, 1.0] + [0.0] * (dimension - 2)
+                high_dimension.upsert([
+                    {"id": "closest", "text": "closest", "vector": closest},
+                    {"id": "other", "text": "other", "vector": other},
+                ])
+                self.assertEqual(high_dimension.search(closest, 1)[0]["document"]["id"], "closest")
+        finally:
+            with psycopg.connect(dsn) as connection:
+                connection.execute(f'DROP TABLE IF EXISTS "{message_table}"')
+                connection.execute(f'DROP TABLE IF EXISTS "{vector_table}"')
+                connection.execute(f'DROP TABLE IF EXISTS "{half_table}"')
+                connection.execute(f'DROP TABLE IF EXISTS "{binary_table}"')
+
     def test_tool_decorator_builds_strict_pydantic_schema(self):
         @tool
         def lookup(user_id: int, include_history: bool = False):
@@ -235,13 +328,21 @@ class SDKTests(unittest.TestCase):
             async def spawn(*args, **kwargs):
                 return FakeProcess()
 
-            agent = Agent(model="local", instructions="Resume.")
+            agent = Agent(
+                model="local", instructions="Resume.",
+                provider=Provider.with_fallbacks(
+                    Provider.openai_compatible("http://primary/v1", name="primary"),
+                    ProviderFallback(Provider.openrouter(), model="openrouter/model-id"),
+                ),
+            )
             with patch.object(Agent, "_engine_path", return_value="/fake/tel"), patch("asyncio.create_subprocess_exec", spawn):
                 result = await agent.resume("run-456")
             return captured["request"], result
 
         request, result = asyncio.run(exercise())
         self.assertEqual(request["resume_run_id"], "run-456")
+        self.assertEqual(request["provider"]["fallbacks"][0]["name"], "openrouter")
+        self.assertEqual(request["provider"]["fallbacks"][0]["model"], "openrouter/model-id")
         self.assertEqual(result.trace_id, "run-456")
         self.assertEqual(result.output, "ok")
 
@@ -398,6 +499,167 @@ class SDKTests(unittest.TestCase):
         result = selected.execute(**arguments.model_dump())
         self.assertEqual(calls, [("budget", 3)])
         self.assertEqual(result[0]["text"], "relevant passage")
+
+    def test_file_vector_store_persists_search_and_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vectors" / "index.json"
+            store = FileVectorStore(path)
+            store.upsert([
+                {"id": "guide", "text": "Closest guide", "vector": [0.9, 0.1], "metadata": {"kind": "guide"}},
+                {"id": "other", "text": "Other direction", "vector": [0, 1]},
+            ])
+            results = FileVectorStore(path).search([1, 0], 1)
+            self.assertEqual(results[0]["id"], "guide")
+            self.assertEqual(results[0]["metadata"], {"kind": "guide"})
+            if os.name != "nt":
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+            store.delete(["guide"])
+            self.assertEqual(FileVectorStore(path).search([1, 0], 1)[0]["id"], "other")
+            with self.assertRaises(ValueError):
+                store.upsert([{"id": "bad", "text": "Bad dimension", "vector": [1, 2, 3]}])
+
+    def test_file_vector_store_can_delete_from_empty_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vectors.json"
+            store = FileVectorStore(path)
+            store.upsert([{"id": "one", "text": "one", "vector": [1, 0]}])
+            store.delete(["one"])
+            reopened = FileVectorStore(path)
+            self.assertEqual(reopened.search([1, 0]), [])
+
+    def test_file_vector_store_filters_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = FileVectorStore(Path(directory) / "vectors.json")
+            store.upsert([
+                {"id": "other", "text": "other tenant", "vector": [1, 0], "metadata": {"tenant": "other"}},
+                {"id": "target", "text": "target tenant", "vector": [0.8, 0.2], "metadata": {"tenant": "target", "active": True}},
+            ])
+            results = store.search([1, 0], metadata_filter={"tenant": "target", "active": True})
+            self.assertEqual([item["id"] for item in results], ["target"])
+
+    def test_project_conversation_tools_share_messages_between_agents(self):
+        room = InMemoryProjectConversation()
+        worker_tools = project_conversation_tools(room, "worker")
+        reviewer_tools = project_conversation_tools(room, "reviewer")
+        async def exercise():
+            sent = await worker_tools[0].execute(**worker_tools[0].input_model.model_validate({
+                "recipient": "reviewer", "content": "Parser is implemented; please review edge cases."
+            }).model_dump())
+            received = await reviewer_tools[1].execute(**reviewer_tools[1].input_model.model_validate({}).model_dump())
+            other_tool = project_conversation_tools(room, "other")[1]
+            other = await other_tool.execute(**other_tool.input_model.model_validate({}).model_dump())
+            return sent, received, other
+        sent, received, other = asyncio.run(exercise())
+        self.assertEqual(sent["sender"], "worker")
+        self.assertEqual([message["content"] for message in received], ["Parser is implemented; please review edge cases."])
+        self.assertEqual(other, [])
+
+    def test_project_conversation_bounds_retained_messages(self):
+        room = InMemoryProjectConversation(max_messages=2)
+        room.send("agent", "one")
+        room.send("agent", "two")
+        room.send("agent", "three")
+        self.assertEqual([message["id"] for message in room.read("agent")], [2, 3])
+
+    def test_provider_fallback_helper_keeps_order_and_approval_helper_marks_tool(self):
+        primary = Provider.openai_compatible("http://primary/v1", name="primary")
+        backup = Provider.openrouter()
+        configured = Provider.with_fallbacks(primary, ProviderFallback(backup, model="openrouter/model"))
+        self.assertEqual([(item.provider.name, item.model) for item in configured.fallbacks], [("openrouter", "openrouter/model")])
+        selected = require_approval(tool(lambda value: value))
+        self.assertTrue(selected.requires_approval)
+
+    def test_protected_tool_waits_for_approval_callback(self):
+        calls = []
+        def change_setting(value: str):
+            calls.append(value)
+            return {"saved": value}
+        selected = require_approval(tool(change_setting))
+
+        class FakeStdin:
+            def __init__(self):
+                self.data = b""
+            def write(self, data):
+                self.data += data
+            async def drain(self):
+                return None
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = FakeStdin()
+
+        event = {"call_id": "call-1", "tool": "change_setting", "arguments": {"value": "new"}, "requires_approval": True}
+        async def exercise():
+            denied = FakeProcess()
+            await Agent(model="local", instructions="Review.", approve_tool=lambda _request: False)._answer_tool(denied, event, {selected.name: selected})
+            allowed = FakeProcess()
+            async def approve(_request):
+                return True
+            await Agent(model="local", instructions="Review.", approve_tool=approve)._answer_tool(allowed, event, {selected.name: selected})
+            return json.loads(denied.stdin.data), json.loads(allowed.stdin.data)
+        denied, allowed = asyncio.run(exercise())
+        self.assertIn("denied", denied["error"])
+        self.assertTrue(allowed["approved"])
+        self.assertEqual(calls, ["new"])
+
+    def test_vector_retriever_uses_embedding_callback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = FileVectorStore(Path(directory) / "vectors.json")
+            store.upsert([{"id": "one", "text": "matching text", "vector": [1.0, 0.0]}])
+            selected = vector_retriever_tool(store, lambda _query: [1.0, 0.0], top_k=1)
+            arguments = selected.input_model.model_validate({"query": "match"})
+            results = asyncio.run(selected.execute(**arguments.model_dump()))
+            self.assertEqual(results[0]["id"], "one")
+
+    def test_wasm_tool_is_sent_to_engine_for_sandbox_execution(self):
+        async def exercise(module_path):
+            captured = {}
+
+            class FakeStdin:
+                def write(self, data):
+                    captured["request"] = json.loads(data)
+                async def drain(self):
+                    return None
+                def close(self):
+                    return None
+
+            class FakeStderr:
+                async def read(self):
+                    return b""
+
+            class FakeProcess:
+                def __init__(self):
+                    self.stdin = FakeStdin()
+                    self.stderr = FakeStderr()
+                    self.stdout = asyncio.StreamReader()
+                    self.stdout.feed_data(b'{"type":"result","run_id":"run-wasm","output":"ok","steps":1,"usage":{"input_tokens":1,"output_tokens":1}}\n')
+                    self.stdout.feed_eof()
+                    self.returncode = 0
+                async def wait(self):
+                    return 0
+
+            async def spawn(*_args, **_kwargs):
+                return FakeProcess()
+
+            agent = Agent(model="local", instructions="Use the sandbox tool.", tools=[wasm_tool(
+                "echo", "Echo JSON input", {"type": "object"}, module_path,
+                timeout=2, memory_pages=4,
+            )])
+            with patch.object(Agent, "_engine_path", return_value="/fake/tel"), patch("asyncio.create_subprocess_exec", spawn):
+                await agent.run("test")
+            return captured["request"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            module_path = Path(directory) / "echo.wasm"
+            module_path.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            request = asyncio.run(exercise(module_path))
+        self.assertEqual(request["tools"][0]["sandbox_module"], "AGFzbQEAAAA=")
+        self.assertEqual(request["tools"][0]["sandbox"], {
+            "timeout_millis": 2000,
+            "memory_pages": 4,
+            "max_input_bytes": 1 << 20,
+            "max_output_bytes": 1 << 20,
+        })
 
 
 if __name__ == "__main__":

@@ -18,9 +18,9 @@ O `tel-ai` precisa permitir que o mesmo agente use APIs hospedadas ou modelos se
 
 ## Escopo de compatibilidade
 
-Alvos planejados incluem OpenAI, Anthropic, Google Gemini e Vertex AI, Azure OpenAI/AI Foundry, AWS Bedrock, Cohere, Mistral, xAI e DeepSeek; gateways como OpenRouter, Groq, Together AI, Fireworks AI e Cerebras; e servidores locais Ollama, vLLM, llama.cpp e SGLang.
+O escopo inclui APIs próprias de OpenAI, Anthropic, Gemini, Vertex AI, Azure OpenAI, Bedrock, Cohere, Mistral, xAI e DeepSeek; gateways OpenAI-compatible como OpenRouter, Groq, Together AI, Fireworks AI e Cerebras; e servidores compatíveis como Ollama, vLLM, llama.cpp e SGLang. A existência de um adapter OpenAI-compatible não equivale a um teste dedicado para cada gateway.
 
-Compatibilidade OpenAI não significa paridade total: tool calling, streaming, JSON schema, visão e limites variam por endpoint e modelo. Uma matriz versionada de capacidades será mantida e validada por integração.
+Compatibilidade OpenAI não significa paridade total: tool calling, streaming, JSON schema, visão e limites variam por endpoint e modelo. O Engine anuncia capacidades por adapter e rejeita recursos que o adapter não declara; capacidades ainda precisam ser verificadas para cada combinação de modelo e endpoint.
 
 ## Consequências
 
@@ -29,11 +29,11 @@ Compatibilidade OpenAI não significa paridade total: tool calling, streaming, J
 - Providers com contratos próprios terão algum código de adaptação e manutenção, em troca de compatibilidade de recursos mais fiel.
 - Adaptadores podem ser compilados no Engine sem carregar dependências de todos os SDKs de terceiros, mantendo inicialização e memória enxutas.
 
-## Estado e próximos adaptadores
+## Estado atual
 
-1. Implementados: contrato público, OpenAI-compatible (streaming), Anthropic Messages (streaming), Gemini Interactions (streaming), Bedrock Converse/ConverseStream, Vertex GenerateContent/streamGenerateContent e Azure OpenAI v1 Chat Completions.
-2. Validar endpoints reais e documentar compatibilidade por modelo/recurso; Azure, Bedrock e Vertex ainda não foram exercitados com contas hospedadas nesta etapa.
-3. Implementar Cohere, Mistral, xAI, DeepSeek e outros protocolos nativos conforme prioridade e cobertura.
+Os adapters nativos atuais incluem OpenAI Chat Completions, Anthropic Messages, Gemini Interactions, Bedrock Converse/ConverseStream, Vertex GenerateContent/streamGenerateContent, Azure OpenAI v1 Chat Completions, Cohere Chat v2, Mistral, xAI e DeepSeek. OpenRouter usa OpenAI-compatible. Testes locais validam os formatos de protocolo com respostas fixture; credenciais hospedadas e diferenças de modelo/região ainda requerem validação real. Consulte [integrações](../integrations.md) para configuração e limitações documentadas.
+
+Novos adapters devem ser priorizados por diferença real de protocolo ou autenticação, com teste fixture e capacidades anunciadas. Gateways que implementam OpenAI-compatible não precisam de um adapter próprio até exigirem comportamento específico.
 
 ## Referências de protocolo local
 

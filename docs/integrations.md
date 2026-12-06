@@ -9,19 +9,29 @@ O aplicativo cria e autentica o cliente MCP usando o SDK/transporte escolhido. O
 Python:
 
 ```python
-from tel import Agent, tools_from_mcp
+from tel import Agent, Provider, tools_from_mcp
 
 mcp_tools = await tools_from_mcp(mcp_session)
-agent = Agent(model="claude-sonnet", instructions="Use as ferramentas disponíveis.", tools=mcp_tools)
+agent = Agent(
+    model="qwen2.5:3b",
+    instructions="Use as ferramentas disponíveis.",
+    tools=mcp_tools,
+    provider=Provider.openai_compatible("http://localhost:11434/v1", name="ollama"),
+)
 ```
 
 TypeScript:
 
 ```typescript
-import { Agent, toolsFromMCP } from '@tel-ai/sdk';
+import { Agent, Provider, toolsFromMCP } from '@tel-ai/sdk';
 
 const tools = await toolsFromMCP(mcpClient);
-const agent = new Agent({ model: 'claude-sonnet', instructions: 'Use the available tools.', tools });
+const agent = new Agent({
+  model: 'qwen2.5:3b',
+  instructions: 'Use the available tools.',
+  tools,
+  provider: Provider.openAICompatible({ baseURL: 'http://localhost:11434/v1', name: 'ollama' }),
+});
 ```
 
 Go usa `tel.ToolsFromMCP(ctx, client)`. O adaptador de Go depende da interface `MCPClient`, que a aplicação pode implementar usando o SDK MCP escolhido.
@@ -37,17 +47,27 @@ Os SDKs descobrem subpastas com `SKILL.md`, leem apenas `name` e `description` n
 Python:
 
 ```python
-from tel import Agent, load_skills
+from tel import Agent, Provider, load_skills
 
-agent = Agent(model="local-model", instructions="Ajude com os documentos.", skills=load_skills(".agents/skills"))
+agent = Agent(
+    model="qwen2.5:3b",
+    instructions="Ajude com os documentos.",
+    skills=load_skills(".agents/skills"),
+    provider=Provider.openai_compatible("http://localhost:11434/v1", name="ollama"),
+)
 ```
 
 TypeScript:
 
 ```typescript
-import { Agent, loadSkills } from '@tel-ai/sdk';
+import { Agent, Provider, loadSkills } from '@tel-ai/sdk';
 
-const agent = new Agent({ model: 'local-model', instructions: 'Help with documents.', skills: loadSkills('.agents/skills') });
+const agent = new Agent({
+  model: 'qwen2.5:3b',
+  instructions: 'Help with documents.',
+  skills: loadSkills('.agents/skills'),
+  provider: Provider.openAICompatible({ baseURL: 'http://localhost:11434/v1', name: 'ollama' }),
+});
 ```
 
 Go usa `tel.LoadSkills(".agents/skills")` e passa o resultado em `AgentConfig.Skills`.
@@ -57,6 +77,8 @@ Go usa `tel.LoadSkills(".agents/skills")` e passa o resultado em `AgentConfig.Sk
 Uma conversa persistente usa `agent.thread(id)` nos SDKs e `RunInThread` em Go. O armazenamento padrão do SDK grava JSON local privado em `.tel/memory`; implemente um store próprio quando precisar de SQLite, Postgres ou armazenamento compartilhado.
 
 `subagent_tool`/`subagentTool` e `tel.SubagentTool` expõem outro agente como tool. A profundidade é obrigatória e os SDKs encaminham ao filho o orçamento de passos e tokens restante. A memória da conversa persiste turnos concluídos; checkpoints permitem retomar execuções interrompidas mantendo a conversa e os resultados de tools já concluídas.
+
+Use `InMemoryProjectConversation` e `project_conversation_tools`/`projectConversationTools` para compartilhar mensagens broadcast ou diretas entre agentes do mesmo processo. Para ações sensíveis, `require_approval`/`requireApproval` e os callbacks `approve_tool`/`approveTool` fazem a aplicação decidir antes de executar a tool. Fallback de provider pode ser configurado com `Provider.with_fallbacks`/`Provider.withFallbacks`, com um alias de modelo por endpoint de fallback. Detalhes e limites estão no [guia de colaboração](agent-collaboration.md).
 
 ## Retomada de execução
 
@@ -179,7 +201,13 @@ Em Go, use `providers.NewOpenRouter(providers.CompatibleConfig{APIKey: key})`; o
 
 ## RAG e vector stores
 
-Os SDKs oferecem `retriever_tool`/`retrieverTool`, e Go expõe `tel.RetrieverTool` sobre a interface pequena `Retriever`. Isso mantém Chroma, Qdrant, pgvector, Weaviate e outros conectores opcionais e permite usar o SDK existente do produto. O helper recebe uma função de busca/adapter; ele não instala nem escolhe um vector store.
+Python, TypeScript e Go incluem `FileVectorStore` com persistência JSON e `PostgresVectorStore` com pgvector. Ambos fazem busca por cosseno e aceitam filtros de metadata; a aplicação fornece embeddings. Os SDKs expõem `vector_retriever_tool`/`vectorRetrieverTool`; Go combina `VectorStoreRetriever` com `tel.RetrieverTool`. O formato JSON é compartilhado entre linguagens e deve ser acessado por apenas um processo escritor por vez. O [guia do vector store](vector-store.md) explica limites e mostra exemplos.
+
+O `PostgresVectorStore` cria HNSW automaticamente em `ensure_schema`/`EnsureSchema` e escolhe entre `vector`, `halfvec` e quantização binária conforme a dimensão, com reranking por cosine para dimensões acima de 4.000. A busca acima de 4.000 dimensões é aproximada e pode reduzir recall; consulte o [guia de vector stores](vector-store.md) para limites, versão mínima do pgvector e impacto dos filtros. Também é possível conectar Qdrant, Chroma, Weaviate ou outro serviço via `retriever_tool`.
+
+## Sandbox de tools
+
+Tools WebAssembly podem ser executadas pelo Engine sem imports de host, sem WASI, filesystem ou rede, com limites de tempo e memória linear. Use `wasm_tool` no Python, `wasmTool` no TypeScript ou `tel.WASMTool` em Go. As funções normais de tools continuam no processo da aplicação. O [guia do sandbox](sandbox.md) documenta o ABI e o módulo de demonstração.
 
 ## Outras integrações e distribuição
 
