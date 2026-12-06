@@ -1,6 +1,6 @@
 # Guia de funcionalidades
 
-Este guia explica o que cada parte do tel-ai faz, como começar a usá-la e onde encontrar exemplos. Os exemplos executáveis estão em [`examples/`](../examples/README.md). O Engine é Go; os SDKs Python e TypeScript executam o Engine localmente via JSON-lines, enquanto ferramentas e etapas de workflows rodam no processo da aplicação.
+Este guia explica o que cada parte do tel-ai faz, como começar a usá-la e onde encontrar exemplos. Os exemplos executáveis estão em [`examples/`](../examples/README.md). O Engine é Go; os SDKs Python e TypeScript executam o Engine localmente via JSON-lines. Tools nativas e etapas de workflows rodam no processo da aplicação; tools WASM rodam no sandbox do Engine.
 
 ## Preparar e executar um exemplo
 
@@ -107,7 +107,11 @@ Use [`examples/skills/resumo`](../examples/skills/resumo) como modelo. Para ativ
 
 ## RAG e retrievers
 
-`retriever_tool`/`retrieverTool` ou `tel.RetrieverTool` transforma uma função de busca em tool do agente e limita o número de resultados com `top_k`/`topK`. O tel-ai define a interface; escolha e configure o vector store ou serviço de busca na aplicação. Os documentos recuperados são enviados ao modelo como resultado da tool, então controle relevância, tamanho e dados sensíveis.
+`retriever_tool`/`retrieverTool` ou `tel.RetrieverTool` transforma uma função de busca em tool do agente e limita o número de resultados com `top_k`/`topK`. Os SDKs incluem `FileVectorStore` e um adaptador de embedding (`vector_retriever_tool`/`vectorRetrieverTool`); Go oferece `FileVectorStore` e `VectorStoreRetriever`. Veja o [guia do vector store local](vector-store.md) para persistência, busca e integração. Também é possível conectar um serviço externo implementando a interface Retriever. Os documentos recuperados são enviados ao modelo como resultado da tool, então controle relevância, tamanho e dados sensíveis.
+
+## Sandbox para tools
+
+Use `wasm_tool`/`wasmTool` ou `tel.WASMTool` para executar uma tool em WebAssembly sem WASI nem imports de host, com limites de tempo e memória. Tools nativas continuam no processo da aplicação. O [guia do sandbox](sandbox.md) documenta o ABI, limites e exemplo executável.
 
 ## Retry de provider
 

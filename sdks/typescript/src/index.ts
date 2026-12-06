@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -260,10 +260,56 @@ export interface ToolDefinition<TInput extends z.ZodType = z.ZodType> {
   input: TInput;
   execute(input: z.infer<TInput>): unknown | Promise<unknown>;
   subagent?: Agent;
+  sandboxModule?: Uint8Array;
+  sandboxConfig?: {
+    timeout_millis: number;
+    memory_pages: number;
+    max_input_bytes: number;
+    max_output_bytes: number;
+  };
 }
 
 export function tool<TInput extends z.ZodType>(definition: ToolDefinition<TInput>): ToolDefinition<TInput> {
   return definition;
+}
+
+export function wasmTool<TInput extends z.ZodType>(options: {
+  name: string;
+  description: string;
+  input: TInput;
+  modulePath: string;
+  timeout?: number;
+  memoryPages?: number;
+  maxInputBytes?: number;
+  maxOutputBytes?: number;
+}): ToolDefinition<TInput> {
+  const timeout = options.timeout ?? 5;
+  const memoryPages = options.memoryPages ?? 64;
+  const maxInputBytes = options.maxInputBytes ?? 1 << 20;
+  const maxOutputBytes = options.maxOutputBytes ?? 1 << 20;
+  if (!options.name.trim() || !options.description.trim()) throw new Error('WASM tool requires name and description');
+  if (!Number.isFinite(timeout) || timeout < 0.001 || timeout > 60 || !Number.isInteger(memoryPages) || memoryPages < 1 || memoryPages > 1024) {
+    throw new Error('WASM timeout must be 1ms..60s and memoryPages 1..1024');
+  }
+  if (!Number.isInteger(maxInputBytes) || maxInputBytes < 1 || maxInputBytes > 1 << 20 ||
+      !Number.isInteger(maxOutputBytes) || maxOutputBytes < 1 || maxOutputBytes > 1 << 20) {
+    throw new Error('WASM input and output limits must be 1..1048576 bytes');
+  }
+  const module = readFileSync(resolve(options.modulePath));
+  if (!module.length || module.length > 16 << 20) throw new Error('WASM module must be between 1 byte and 16 MiB');
+  return {
+    name: options.name,
+    description: options.description,
+    input: options.input,
+    execute: () => { throw new Error('sandboxed tools must be executed by the tel Engine'); },
+    sandboxModule: new Uint8Array(module),
+    sandboxConfig: {
+      timeout_millis: Math.max(1, Math.trunc(timeout * 1000)),
+      memory_pages: memoryPages,
+      max_input_bytes: maxInputBytes,
+      max_output_bytes: maxOutputBytes,
+    },
+  };
 }
 
 export interface RunResult<TOutput> {
@@ -668,6 +714,8 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
         description: item.description,
         input_schema: z.toJSONSchema(item.input),
         delegates: item.subagent !== undefined,
+        sandbox_module: item.sandboxModule ? Buffer.from(item.sandboxModule).toString('base64') : undefined,
+        sandbox: item.sandboxConfig,
       })),
     };
 
@@ -810,6 +858,137 @@ export function retrieverTool(
     input: z.object({ query: z.string() }),
     execute: ({ query }: { query: string }) => search(query, topK),
   };
+}
+
+export interface VectorRecord {
+  id: string;
+  text: string;
+  vector: number[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface VectorMatch extends Omit<VectorRecord, 'vector'> {
+  score: number;
+}
+
+interface VectorIndexFile {
+  version: 1;
+  dimension: number;
+  records: VectorRecord[];
+}
+
+/** Local single-process vector index with exact cosine search. */
+export class FileVectorStore {
+  private records = new Map<string, VectorRecord>();
+  private dimension = 0;
+
+  constructor(readonly path: string) {
+    if (!existsSync(path)) return;
+    let index: VectorIndexFile;
+    try { index = JSON.parse(readFileSync(path, 'utf8')) as VectorIndexFile; }
+    catch (error) { throw new Error(`could not read vector index: ${String(error)}`); }
+    if (index.version !== 1 || !Array.isArray(index.records) || !Number.isInteger(index.dimension) ||
+        index.dimension < 0 || (index.dimension === 0 && index.records.length > 0)) {
+      throw new Error('unsupported or invalid vector index');
+    }
+    this.dimension = index.dimension;
+    for (const record of index.records) {
+      this.validateRecord(record, this.dimension);
+      if (this.records.has(record.id)) throw new Error(`duplicate vector record id ${record.id}`);
+      this.records.set(record.id, this.cloneRecord(record));
+    }
+  }
+
+  upsert(records: VectorRecord[]): void {
+    if (!records.length) return;
+    const dimension = this.dimension || records[0].vector.length;
+    const seen = new Set<string>();
+    for (const record of records) {
+      this.validateRecord(record, dimension);
+      if (seen.has(record.id)) throw new Error(`duplicate vector record id ${record.id} in upsert`);
+      seen.add(record.id);
+    }
+    const updated = new Map(this.records);
+    for (const record of records) updated.set(record.id, this.cloneRecord(record));
+    this.writeIndex(dimension, updated);
+    this.records = updated;
+    this.dimension = dimension;
+  }
+
+  delete(ids: string[]): void {
+    if (!this.dimension && !this.records.size) return;
+    const updated = new Map(this.records);
+    for (const id of ids) updated.delete(id);
+    this.writeIndex(this.dimension, updated);
+    this.records = updated;
+  }
+
+  search(vector: number[], topK = 5): VectorMatch[] {
+    if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error('topK must be between 1 and 100');
+    const queryNorm = this.norm(vector);
+    if (!this.dimension || vector.length !== this.dimension) {
+      throw new Error(`query vector dimension ${vector.length} does not match index dimension ${this.dimension}`);
+    }
+    return [...this.records.values()].map((record) => {
+      const score = record.vector.reduce((sum, value, index) => sum + vector[index] * value, 0) /
+        (queryNorm * this.norm(record.vector));
+      return {
+        id: record.id, text: record.text,
+        ...(record.metadata ? { metadata: record.metadata } : {}),
+        score,
+      };
+    }).sort((left, right) => right.score - left.score || left.id.localeCompare(right.id)).slice(0, topK);
+  }
+
+  private validateRecord(record: VectorRecord, dimension: number): void {
+    if (!record || typeof record.id !== 'string' || !record.id.trim() || typeof record.text !== 'string' || !record.text.trim()) {
+      throw new Error('vector record requires a non-empty id and text');
+    }
+    if (!Array.isArray(record.vector) || !dimension || record.vector.length !== dimension) {
+      throw new Error(`vector dimension must be ${dimension}`);
+    }
+    this.norm(record.vector);
+  }
+
+  private norm(vector: number[]): number {
+    if (!vector.length || vector.some((value) => !Number.isFinite(value))) throw new Error('vector values must be finite numbers');
+    const norm = Math.hypot(...vector);
+    if (!Number.isFinite(norm) || !norm) throw new Error('vector norm must be finite and greater than zero');
+    return norm;
+  }
+
+  private cloneRecord(record: VectorRecord): VectorRecord {
+    return JSON.parse(JSON.stringify(record)) as VectorRecord;
+  }
+
+  private writeIndex(dimension: number, records: Map<string, VectorRecord>): void {
+    const directory = dirname(resolve(this.path));
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const index: VectorIndexFile = {
+      version: 1,
+      dimension,
+      records: [...records.keys()].sort().map((id) => records.get(id)!),
+    };
+    const temporary = join(directory, `.tel-vectors-${randomUUID()}.tmp`);
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(index));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    try { renameSync(temporary, resolve(this.path)); }
+    finally { try { unlinkSync(temporary); } catch { /* rename consumed the temporary path */ } }
+  }
+}
+
+export function vectorRetrieverTool(
+  store: FileVectorStore,
+  embed: (query: string) => number[] | Promise<number[]>,
+  options: { name?: string; description?: string; topK?: number } = {},
+): ToolDefinition<z.ZodObject> {
+  const topK = options.topK ?? 5;
+  return retrieverTool(async (query) => store.search(await embed(query), topK), { ...options, topK });
 }
 
 export interface MCPClientLike {

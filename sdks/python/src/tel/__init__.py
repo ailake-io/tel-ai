@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import inspect
 import json
+import math
 import os
 import platform
 import shutil
@@ -140,6 +142,8 @@ class Tool:
     input_model: type[BaseModel]
     execute: Callable[..., Any]
     subagent: "Agent | None" = None
+    sandbox_module: bytes | None = None
+    sandbox_config: dict[str, int] | None = None
 
 
 def tool(function: F) -> Tool:
@@ -158,6 +162,44 @@ def tool(function: F) -> Tool:
         **fields,
     )
     return Tool(function.__name__, inspect.getdoc(function) or "", input_model.model_json_schema(), input_model, function)
+
+
+def wasm_tool(
+    name: str,
+    description: str,
+    input_schema: dict[str, Any],
+    module_path: str | Path,
+    *,
+    timeout: float = 5,
+    memory_pages: int = 64,
+    max_input_bytes: int = 1 << 20,
+    max_output_bytes: int = 1 << 20,
+) -> Tool:
+    """Load a capability-free WebAssembly tool for execution by the Go Engine."""
+    if not name.strip() or not description.strip() or not isinstance(input_schema, dict):
+        raise ValueError("WASM tools require name, description, and an object input schema")
+    if not 0.001 <= timeout <= 60 or not 1 <= memory_pages <= 1024:
+        raise ValueError("WASM timeout must be 1ms..60s and memory_pages 1..1024")
+    if not 1 <= max_input_bytes <= 1 << 20 or not 1 <= max_output_bytes <= 1 << 20:
+        raise ValueError("WASM input and output limits must be 1..1048576 bytes")
+    module = Path(module_path).read_bytes()
+    if not module or len(module) > 16 << 20:
+        raise ValueError("WASM module must be between 1 byte and 16 MiB")
+    input_model = create_model("SandboxedToolInput", __config__=ConfigDict(extra="allow"))
+
+    def not_executed_in_sdk(**_: Any) -> None:
+        raise RuntimeError("sandboxed tools must be executed by the tel Engine")
+
+    return Tool(
+        name, description, input_schema, input_model, not_executed_in_sdk,
+        sandbox_module=module,
+        sandbox_config={
+            "timeout_millis": max(1, int(timeout * 1000)),
+            "memory_pages": memory_pages,
+            "max_input_bytes": max_input_bytes,
+            "max_output_bytes": max_output_bytes,
+        },
+    )
 
 
 @dataclass
@@ -686,10 +728,18 @@ class Agent:
         schema = self.output_schema
         if isinstance(schema, type) and issubclass(schema, BaseModel):
             schema = schema.model_json_schema()
-        wire_tools = [
-            {"name": item.name, "description": item.description, "input_schema": item.input_schema, "delegates": item.subagent is not None}
-            for item in self.tools
-        ]
+        wire_tools = []
+        for item in self.tools:
+            wire_tool = {
+                "name": item.name,
+                "description": item.description,
+                "input_schema": item.input_schema,
+                "delegates": item.subagent is not None,
+            }
+            if item.sandbox_module is not None:
+                wire_tool["sandbox_module"] = base64.b64encode(item.sandbox_module).decode("ascii")
+                wire_tool["sandbox"] = item.sandbox_config or {}
+            wire_tools.append(wire_tool)
         run_max_steps = min(self.max_steps, max_steps) if max_steps is not None else self.max_steps
         run_max_output_tokens = min(self.max_output_tokens, max_output_tokens) if max_output_tokens is not None else self.max_output_tokens
         if run_max_steps <= 0 or run_max_output_tokens <= 0:
@@ -967,8 +1017,135 @@ def retriever_tool(
     return Tool(name, description, schema, model, execute)
 
 
+class FileVectorStore:
+    """Single-process local vector index using exact cosine similarity."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._records: dict[str, dict[str, Any]] = {}
+        self._dimension = 0
+        if self.path.exists():
+            try:
+                index = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise ValueError(f"could not read vector index: {error}") from error
+            if index.get("version") != 1 or not isinstance(index.get("records"), list):
+                raise ValueError("unsupported or invalid vector index")
+            self._dimension = index.get("dimension", 0)
+            if not isinstance(self._dimension, int) or self._dimension < 0 or (self._dimension == 0 and index["records"]):
+                raise ValueError("vector index has an invalid dimension")
+            for record in index["records"]:
+                self._validate_record(record, self._dimension)
+                if record["id"] in self._records:
+                    raise ValueError(f"duplicate vector record id {record['id']!r}")
+                self._records[record["id"]] = record
+
+    def upsert(self, records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        with self._lock:
+            dimension = self._dimension or len(records[0].get("vector", []))
+            seen: set[str] = set()
+            for record in records:
+                self._validate_record(record, dimension)
+                if record["id"] in seen:
+                    raise ValueError(f"duplicate vector record id {record['id']!r} in upsert")
+                seen.add(record["id"])
+            updated = {key: self._clone_record(value) for key, value in self._records.items()}
+            updated.update({record["id"]: self._clone_record(record) for record in records})
+            self._write_index(dimension, updated)
+            self._records, self._dimension = updated, dimension
+
+    def delete(self, ids: list[str]) -> None:
+        with self._lock:
+            if not self._dimension and not self._records:
+                return
+            deleted = set(ids)
+            updated = {key: value for key, value in self._records.items() if key not in deleted}
+            self._write_index(self._dimension, updated)
+            self._records = updated
+
+    def search(self, vector: list[float], top_k: int = 5) -> list[dict[str, Any]]:
+        if not 1 <= top_k <= 100:
+            raise ValueError("top_k must be between 1 and 100")
+        query_norm = self._norm(vector)
+        with self._lock:
+            if not self._dimension or len(vector) != self._dimension:
+                raise ValueError(f"query vector dimension {len(vector)} does not match index dimension {self._dimension}")
+            matches = []
+            for record in self._records.values():
+                candidate = record["vector"]
+                score = sum(float(a) * float(b) for a, b in zip(vector, candidate)) / (query_norm * self._norm(candidate))
+                matches.append({
+                    "id": record["id"], "text": record["text"],
+                    **({"metadata": record["metadata"]} if record.get("metadata") is not None else {}),
+                    "score": score,
+                })
+            matches.sort(key=lambda item: (-item["score"], item["id"]))
+            return matches[:top_k]
+
+    @classmethod
+    def _validate_record(cls, record: Any, dimension: int) -> None:
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str) or not record["id"].strip():
+            raise ValueError("vector record requires a non-empty string id")
+        if not isinstance(record.get("text"), str) or not record["text"].strip():
+            raise ValueError("vector record requires non-empty text")
+        vector = record.get("vector")
+        if not isinstance(vector, list) or len(vector) != dimension or dimension <= 0:
+            raise ValueError(f"vector dimension must be {dimension}")
+        cls._norm(vector)
+
+    @staticmethod
+    def _norm(vector: list[float]) -> float:
+        if not vector or any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector):
+            raise ValueError("vector values must be finite numbers")
+        norm = math.hypot(*(float(value) for value in vector))
+        if not math.isfinite(norm) or norm == 0:
+            raise ValueError("vector norm must be greater than zero")
+        return norm
+
+    @staticmethod
+    def _clone_record(record: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(json.dumps(record, ensure_ascii=False, allow_nan=False))
+
+    def _write_index(self, dimension: int, records: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        index = {"version": 1, "dimension": dimension, "records": [records[key] for key in sorted(records)]}
+        encoded = json.dumps(index, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".tel-vectors-", suffix=".tmp", dir=self.path.parent)
+        temporary = Path(temporary_name)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(encoded)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def vector_retriever_tool(
+    store: FileVectorStore,
+    embed: Callable[[str], Any],
+    *,
+    name: str = "search_knowledge",
+    description: str = "Search the local vector store.",
+    top_k: int = 5,
+) -> Tool:
+    """Connect a caller-provided embedding function to the local vector store."""
+    async def search(query: str, limit: int) -> list[dict[str, Any]]:
+        vector = embed(query)
+        if inspect.isawaitable(vector):
+            vector = await vector
+        return store.search(vector, limit)
+
+    return retriever_tool(search, name=name, description=description, top_k=top_k)
+
+
 __all__ = [
-    "Agent", "AgentRunError", "FileMemoryStore", "Provider", "RunResult", "Skill", "Thread", "Tool",
+    "Agent", "AgentRunError", "FileMemoryStore", "FileVectorStore", "Provider", "RunResult", "Skill", "Thread", "Tool",
     "WorkflowDefinition", "WorkflowWorker", "WorkflowCancellation",
-    "get_mcp_prompt", "load_skills", "read_mcp_resource", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp",
+    "get_mcp_prompt", "load_skills", "read_mcp_resource", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp", "vector_retriever_tool", "wasm_tool",
 ]

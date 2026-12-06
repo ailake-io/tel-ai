@@ -55,10 +55,19 @@ type stdioProviderConfig struct {
 }
 
 type stdioTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
-	Delegates   bool            `json:"delegates,omitempty"`
+	Name          string             `json:"name"`
+	Description   string             `json:"description"`
+	InputSchema   json.RawMessage    `json:"input_schema"`
+	SandboxModule []byte             `json:"sandbox_module,omitempty"`
+	Sandbox       stdioSandboxConfig `json:"sandbox,omitempty"`
+	Delegates     bool               `json:"delegates,omitempty"`
+}
+
+type stdioSandboxConfig struct {
+	TimeoutMillis  uint32 `json:"timeout_millis,omitempty"`
+	MemoryPages    uint32 `json:"memory_pages,omitempty"`
+	MaxInputBytes  uint32 `json:"max_input_bytes,omitempty"`
+	MaxOutputBytes uint32 `json:"max_output_bytes,omitempty"`
 }
 
 type stdioToolResult struct {
@@ -87,7 +96,9 @@ type toolResponse struct {
 
 func runStdio() error {
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
+	// A 16 MiB WASM module expands to roughly 22 MiB when Base64 encoded in
+	// the SDK JSON-lines request.
+	scanner.Buffer(make([]byte, 4096), 32<<20)
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
 			return err
@@ -133,10 +144,18 @@ func runStdio() error {
 		name := spec.Name
 		tools[index] = tel.Tool{
 			Name: name, Description: spec.Description, InputSchema: spec.InputSchema,
-			Delegates: spec.Delegates, SerializedDelegation: spec.Delegates,
-			Execute: func(ctx context.Context, arguments json.RawMessage) (json.RawMessage, error) {
-				return session.invokeTool(ctx, name, arguments)
+			SandboxModule: spec.SandboxModule, SandboxConfig: tel.WASMSandboxConfig{
+				Timeout:        time.Duration(spec.Sandbox.TimeoutMillis) * time.Millisecond,
+				MemoryPages:    spec.Sandbox.MemoryPages,
+				MaxInputBytes:  spec.Sandbox.MaxInputBytes,
+				MaxOutputBytes: spec.Sandbox.MaxOutputBytes,
 			},
+			Delegates: spec.Delegates, SerializedDelegation: spec.Delegates,
+		}
+		if len(spec.SandboxModule) == 0 {
+			tools[index].Execute = func(ctx context.Context, arguments json.RawMessage) (json.RawMessage, error) {
+				return session.invokeTool(ctx, name, arguments)
+			}
 		}
 	}
 	agent, err := tel.NewAgent(tel.AgentConfig{

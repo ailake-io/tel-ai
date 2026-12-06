@@ -6,8 +6,8 @@ O projeto mantém um Engine em Go e três APIs públicas no mesmo repositório:
 
 | Linguagem | Pacote/API | Execução |
 |---|---|---|
-| Python | Pacote `tel-ai`, import `tel` | O SDK chama o Engine local pelo CLI `tel run --stdio`; tools rodam no processo Python. |
-| TypeScript/JavaScript | Pacote `@tel-ai/sdk` | O SDK chama o Engine local pelo CLI; tools rodam no processo Node.js. |
+| Python | Pacote `tel-ai`, import `tel` | O SDK chama o Engine local pelo CLI `tel run --stdio`; tools Python rodam no processo do app e tools WASM vão ao Engine. |
+| TypeScript/JavaScript | Pacote `@tel-ai/sdk` | O SDK chama o Engine local pelo CLI; tools JavaScript rodam no app e tools WASM vão ao Engine. |
 | Go | Módulo `github.com/tel-ai/tel`, pacote `github.com/tel-ai/tel/core` | API in-process; implementações de `providers.Provider` podem ser usadas diretamente. |
 
 Python usa type hints e Pydantic; TypeScript usa Zod; Go expõe structs, interfaces e `context.Context`. Os SDKs compartilham agentes, tools, providers, eventos, memória local, checkpoints e workflows PostgreSQL, respeitando as diferenças de cada linguagem.
@@ -41,9 +41,9 @@ Os guias [`funcionalidades`](funcionalidades.md), [`integrações`](integrations
 
 ## Transporte real entre SDKs e Engine
 
-O protocolo usado hoje por Python e TypeScript é JSON-lines em pipes locais (`tel run --stdio` e `tel workflow`). As ferramentas de agente e handlers de workflow permanecem no processo da aplicação. O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas os SDKs atuais não usam clientes ou servidores gRPC.
+O protocolo usado hoje por Python e TypeScript é JSON-lines em pipes locais (`tel run --stdio` e `tel workflow`). Tools nativas e handlers de workflow permanecem no processo da aplicação; tools WASM são encaminhadas ao Engine para execução isolada. O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas os SDKs atuais não usam clientes ou servidores gRPC.
 
-Go chama a API do Engine dentro do mesmo processo. Não há daemon remoto, sandbox de tools ou execução isolada fornecida pelo projeto. MCP e busca/RAG são adapters para sessões e serviços que a aplicação já controla.
+Go chama a API do Engine dentro do mesmo processo. Não há daemon remoto. Tools normais executam no processo da aplicação; os SDKs também podem enviar módulos WASM ao Engine para execução sem imports de host. MCP continua usando sessões que a aplicação já controla. Os três SDKs incluem um vector store local com formato de arquivo compartilhado e embeddings fornecidos pela aplicação.
 
 ## Fora do escopo atual
 

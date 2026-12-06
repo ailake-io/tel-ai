@@ -199,7 +199,13 @@ Em Go, use `providers.NewOpenRouter(providers.CompatibleConfig{APIKey: key})`; o
 
 ## RAG e vector stores
 
-Os SDKs oferecem `retriever_tool`/`retrieverTool`, e Go expõe `tel.RetrieverTool` sobre a interface pequena `Retriever`. Isso mantém Chroma, Qdrant, pgvector, Weaviate e outros conectores opcionais e permite usar o SDK existente do produto. O helper recebe uma função de busca/adapter; ele não instala nem escolhe um vector store.
+Python, TypeScript e Go incluem um `FileVectorStore` próprio com persistência JSON e busca exata por cosseno. A aplicação fornece embeddings; não há modelo de embedding embutido. Os SDKs expõem `vector_retriever_tool`/`vectorRetrieverTool`; Go combina `VectorStoreRetriever` com `tel.RetrieverTool`. O formato de arquivo é compartilhado entre as linguagens e o índice deve ser acessado por apenas um processo escritor por vez. O [guia do vector store](vector-store.md) explica limites e mostra exemplos.
+
+Para ferramentas que precisem de escrita concorrente, escala horizontal ou filtragem avançada, continue usando Qdrant, pgvector, Chroma, Weaviate ou outro serviço via `retriever_tool`.
+
+## Sandbox de tools
+
+Tools WebAssembly podem ser executadas pelo Engine sem imports de host, sem WASI, filesystem ou rede, com limites de tempo e memória linear. Use `wasm_tool` no Python, `wasmTool` no TypeScript ou `tel.WASMTool` em Go. As funções normais de tools continuam no processo da aplicação. O [guia do sandbox](sandbox.md) documenta o ABI e o módulo de demonstração.
 
 ## Outras integrações e distribuição
 

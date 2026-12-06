@@ -10,7 +10,7 @@ O `tel-ai` é um projeto open source em um único repositório, sob Apache-2.0. 
 Aplicação Python ─ SDK Python ─┐                   ┌─ providers e runtime
                                ├─ JSON-lines/stdio ┤  Go (tel)
 Aplicação Node.js ─ SDK TS ────┘                   └─ traces/checkpoints locais
-       tools e handlers rodam no processo da aplicação
+       tools nativas e handlers rodam na aplicação; WASM vai ao Engine
 
 Aplicação Go ───────────── API Go in-process ─────── runtime/providers
 
@@ -18,7 +18,7 @@ Workers de workflow ─ SDK ou API Go ─ PostgreSQL compartilhado
 Runtime/SDKs ─ exportação OTLP/HTTP ─ collector configurado pelo usuário
 ```
 
-O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas não é o transporte usado pelos SDKs atuais. Não há daemon remoto, servidor gRPC ou execução isolada de tools.
+O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas não é o transporte usado pelos SDKs atuais. Não há daemon remoto nem servidor gRPC. Tools normais rodam no processo da aplicação; módulos WebAssembly rodam isolados, sem imports de host.
 
 ## Interfaces e comandos
 
@@ -29,7 +29,7 @@ O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas não é o tran
 | TypeScript/JavaScript | Pacote `@tel-ai/sdk`; Engine local via `tel run --stdio` |
 | Go | Módulo `github.com/tel-ai/tel`, API pública em `github.com/tel-ai/tel/core` |
 
-Python e TypeScript executam as funções de tool e handlers de workflow no processo do aplicativo e devolvem os resultados pelo protocolo JSON-lines. Go chama o runtime no próprio processo.
+Python e TypeScript executam funções de tool e handlers de workflow no processo do aplicativo e devolvem os resultados pelo protocolo JSON-lines. Tools WebAssembly são enviadas ao Engine para execução isolada. Go chama o runtime no próprio processo.
 
 ## Recursos implementados
 
@@ -38,16 +38,20 @@ Python e TypeScript executam as funções de tool e handlers de workflow no proc
 - Threads com memória local, checkpoints locais e PostgreSQL, subagentes com limites e workflows duráveis distribuídos em PostgreSQL.
 - Workflows com fila compartilhada, leases e execução at-least-once. Uma etapa pode ser repetida após falha; efeitos externos precisam de handlers idempotentes.
 - Traces locais, replay de eventos gravados, exportação OTLP/HTTP e `tel eval` com comparadores e judge opcional. Fixtures de tool em eval não executam ações externas.
-- Adapters para sessões MCP já conectadas pelo aplicativo, Agent Skills no formato `SKILL.md` e interface de retriever para integração RAG.
+- Tools WebAssembly executadas sem imports de host, além de ferramentas normais registradas no processo da aplicação.
+- Vector store local persistente em arquivo JSON, com busca exata por cosseno e embeddings fornecidos pela aplicação.
+- Adapters para sessões MCP já conectadas pelo aplicativo, Agent Skills no formato `SKILL.md` e retrievers para integração RAG.
 
 O CLI é consultado com `tel help`; exemplos prontos e comandos de execução estão em [`examples/`](examples/README.md). Configuração de providers, workflows e OTLP está em [`docs/integrations.md`](docs/integrations.md), e o uso das APIs está em [`docs/funcionalidades.md`](docs/funcionalidades.md).
 
 ## O que os recursos não fornecem
 
 - `tel replay` reemite eventos persistidos; não chama novamente o modelo nem repete as tools.
-- O projeto não inclui sandbox para tools, vector store, roteamento/fallback automático entre modelos ou fluxo integrado de aprovação humana.
+- O sandbox está disponível para módulos WebAssembly sem WASI/imports; funções nativas Python/TypeScript/Go continuam no processo da aplicação.
+- O vector store local é single-process, carrega o índice em memória e faz busca exata; não substitui um serviço distribuído para índices grandes.
+- O projeto não inclui roteamento/fallback automático entre modelos ou fluxo integrado de aprovação humana.
 - MCP adapta tools/resources/prompts de uma sessão criada pelo aplicativo; não gerencia transporte, autorização nem credenciais.
-- O retriever é uma interface/adaptador. A aplicação escolhe e opera o vector store.
+- A aplicação fornece embeddings e escolhe entre o vector store local e serviços externos.
 - Compatibilidade por protocolo não garante que todo recurso funcione em todos os modelos, endpoints ou regiões.
 
 ## Distribuição e validação

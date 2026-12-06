@@ -24,6 +24,8 @@ type Tool struct {
 	Description          string
 	InputSchema          json.RawMessage
 	Execute              func(context.Context, json.RawMessage) (json.RawMessage, error)
+	SandboxModule        []byte
+	SandboxConfig        WASMSandboxConfig
 	Delegates            bool
 	SerializedDelegation bool
 }
@@ -114,7 +116,24 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		config.MaxParallelTools = 8
 	}
 	tools := make(map[string]Tool, len(config.Tools))
-	for _, tool := range config.Tools {
+	for index := range config.Tools {
+		tool := &config.Tools[index]
+		if len(tool.SandboxModule) > 0 {
+			if tool.Execute != nil {
+				return nil, fmt.Errorf("%w: tool %q cannot define both Execute and a sandbox module", ErrInvalidAgent, tool.Name)
+			}
+			if len(tool.SandboxModule) > maxWASMModuleBytes {
+				return nil, fmt.Errorf("%w: WASM tool %q exceeds the %d MiB module limit", ErrInvalidAgent, tool.Name, maxWASMModuleBytes>>20)
+			}
+			if err := normalizeWASMSandboxConfig(&tool.SandboxConfig); err != nil {
+				return nil, fmt.Errorf("%w: tool %q: %v", ErrInvalidAgent, tool.Name, err)
+			}
+			moduleBytes := append([]byte(nil), tool.SandboxModule...)
+			sandboxConfig := tool.SandboxConfig
+			tool.Execute = func(ctx context.Context, input json.RawMessage) (json.RawMessage, error) {
+				return executeWASMTool(ctx, moduleBytes, input, sandboxConfig)
+			}
+		}
 		if tool.Name == "" || tool.Execute == nil {
 			return nil, fmt.Errorf("%w: each tool needs a name and executor", ErrInvalidAgent)
 		}
@@ -124,7 +143,7 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 		if tool.Delegates && config.MaxDelegationDepth == 0 {
 			return nil, fmt.Errorf("%w: delegated tools require max delegation depth", ErrInvalidAgent)
 		}
-		tools[tool.Name] = tool
+		tools[tool.Name] = *tool
 	}
 	return &Agent{config: config, tools: tools}, nil
 }
@@ -678,16 +697,19 @@ func (a *Agent) saveCheckpoint(ctx context.Context, checkpoint *RunCheckpoint) e
 
 func (a *Agent) fingerprint() string {
 	type fingerprintTool struct {
-		Name        string          `json:"name"`
-		Description string          `json:"description"`
-		InputSchema json.RawMessage `json:"input_schema,omitempty"`
-		Delegates   bool            `json:"delegates,omitempty"`
+		Name        string            `json:"name"`
+		Description string            `json:"description"`
+		InputSchema json.RawMessage   `json:"input_schema,omitempty"`
+		SandboxHash string            `json:"sandbox_hash,omitempty"`
+		Sandbox     WASMSandboxConfig `json:"sandbox,omitempty"`
+		Delegates   bool              `json:"delegates,omitempty"`
 	}
 	tools := make([]fingerprintTool, 0, len(a.config.Tools))
 	for _, tool := range a.config.Tools {
 		tools = append(tools, fingerprintTool{
 			Name: tool.Name, Description: tool.Description,
-			InputSchema: tool.InputSchema, Delegates: tool.Delegates,
+			InputSchema: tool.InputSchema, Sandbox: tool.SandboxConfig, Delegates: tool.Delegates,
+			SandboxHash: wasmModuleFingerprint(tool.SandboxModule),
 		})
 	}
 	value, _ := json.Marshal(struct {

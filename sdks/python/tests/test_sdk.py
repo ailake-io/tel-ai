@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from tel import Agent, AgentRunError, FileMemoryStore, Provider, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, read_mcp_resource, retriever_tool, subagent_tool, tool, tools_from_mcp
+from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, Provider, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, read_mcp_resource, retriever_tool, subagent_tool, tool, tools_from_mcp, vector_retriever_tool, wasm_tool
 
 
 class SDKTests(unittest.TestCase):
@@ -398,6 +398,91 @@ class SDKTests(unittest.TestCase):
         result = selected.execute(**arguments.model_dump())
         self.assertEqual(calls, [("budget", 3)])
         self.assertEqual(result[0]["text"], "relevant passage")
+
+    def test_file_vector_store_persists_search_and_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vectors" / "index.json"
+            store = FileVectorStore(path)
+            store.upsert([
+                {"id": "guide", "text": "Closest guide", "vector": [0.9, 0.1], "metadata": {"kind": "guide"}},
+                {"id": "other", "text": "Other direction", "vector": [0, 1]},
+            ])
+            results = FileVectorStore(path).search([1, 0], 1)
+            self.assertEqual(results[0]["id"], "guide")
+            self.assertEqual(results[0]["metadata"], {"kind": "guide"})
+            self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+            store.delete(["guide"])
+            self.assertEqual(FileVectorStore(path).search([1, 0], 1)[0]["id"], "other")
+            with self.assertRaises(ValueError):
+                store.upsert([{"id": "bad", "text": "Bad dimension", "vector": [1, 2, 3]}])
+
+    def test_file_vector_store_can_delete_from_empty_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vectors.json"
+            store = FileVectorStore(path)
+            store.upsert([{"id": "one", "text": "one", "vector": [1, 0]}])
+            store.delete(["one"])
+            reopened = FileVectorStore(path)
+            self.assertEqual(reopened.search([1, 0]), [])
+
+    def test_vector_retriever_uses_embedding_callback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = FileVectorStore(Path(directory) / "vectors.json")
+            store.upsert([{"id": "one", "text": "matching text", "vector": [1.0, 0.0]}])
+            selected = vector_retriever_tool(store, lambda _query: [1.0, 0.0], top_k=1)
+            arguments = selected.input_model.model_validate({"query": "match"})
+            results = asyncio.run(selected.execute(**arguments.model_dump()))
+            self.assertEqual(results[0]["id"], "one")
+
+    def test_wasm_tool_is_sent_to_engine_for_sandbox_execution(self):
+        async def exercise(module_path):
+            captured = {}
+
+            class FakeStdin:
+                def write(self, data):
+                    captured["request"] = json.loads(data)
+                async def drain(self):
+                    return None
+                def close(self):
+                    return None
+
+            class FakeStderr:
+                async def read(self):
+                    return b""
+
+            class FakeProcess:
+                def __init__(self):
+                    self.stdin = FakeStdin()
+                    self.stderr = FakeStderr()
+                    self.stdout = asyncio.StreamReader()
+                    self.stdout.feed_data(b'{"type":"result","run_id":"run-wasm","output":"ok","steps":1,"usage":{"input_tokens":1,"output_tokens":1}}\n')
+                    self.stdout.feed_eof()
+                    self.returncode = 0
+                async def wait(self):
+                    return 0
+
+            async def spawn(*_args, **_kwargs):
+                return FakeProcess()
+
+            agent = Agent(model="local", instructions="Use the sandbox tool.", tools=[wasm_tool(
+                "echo", "Echo JSON input", {"type": "object"}, module_path,
+                timeout=2, memory_pages=4,
+            )])
+            with patch.object(Agent, "_engine_path", return_value="/fake/tel"), patch("asyncio.create_subprocess_exec", spawn):
+                await agent.run("test")
+            return captured["request"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            module_path = Path(directory) / "echo.wasm"
+            module_path.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            request = asyncio.run(exercise(module_path))
+        self.assertEqual(request["tools"][0]["sandbox_module"], "AGFzbQEAAAA=")
+        self.assertEqual(request["tools"][0]["sandbox"], {
+            "timeout_millis": 2000,
+            "memory_pages": 4,
+            "max_input_bytes": 1 << 20,
+            "max_output_bytes": 1 << 20,
+        })
 
 
 if __name__ == "__main__":

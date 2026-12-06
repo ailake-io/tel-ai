@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Agent, FileMemoryStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, readMCPResource, retrieverTool, subagentTool, tool, toolsFromMCP } from '../dist/index.js';
+import { Agent, FileMemoryStore, FileVectorStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, readMCPResource, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -241,4 +241,71 @@ test('retriever helper bounds result count', async () => {
   }, { topK: 3 });
   assert.deepEqual(await search.execute(search.input.parse({ query: 'budget' })), [{ text: 'relevant passage' }]);
   assert.deepEqual(calls, [['budget', 3]]);
+});
+
+test('file vector store persists records and ranks by cosine similarity', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const path = join(directory, 'vectors', 'index.json');
+    const store = new FileVectorStore(path);
+    store.upsert([
+      { id: 'guide', text: 'Closest guide', vector: [0.9, 0.1], metadata: { kind: 'guide' } },
+      { id: 'other', text: 'Other direction', vector: [0, 1] },
+    ]);
+    const result = new FileVectorStore(path).search([1, 0], 1);
+    assert.equal(result[0].id, 'guide');
+    assert.deepEqual(result[0].metadata, { kind: 'guide' });
+    store.delete(['guide']);
+    assert.equal(new FileVectorStore(path).search([1, 0], 1)[0].id, 'other');
+    assert.throws(() => store.upsert([{ id: 'bad', text: 'Bad dimension', vector: [1, 2, 3] }]));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('file vector store can delete from an empty index and reopen it', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const path = join(directory, 'index.json');
+    const store = new FileVectorStore(path);
+    store.upsert([{ id: 'one', text: 'one', vector: [1, 0] }]);
+    store.delete(['one']);
+    const reopened = new FileVectorStore(path);
+    assert.deepEqual(reopened.search([1, 0]), []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('vector retriever embeds the query and searches the built-in store', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const store = new FileVectorStore(join(directory, 'index.json'));
+    store.upsert([{ id: 'one', text: 'matching text', vector: [1, 0] }]);
+    const retriever = vectorRetrieverTool(store, async () => [1, 0], { topK: 1 });
+    assert.equal((await retriever.execute({ query: 'match' }))[0].id, 'one');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('WASM tool loads a module and applies sandbox resource limits', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-wasm-'));
+  try {
+    const modulePath = join(directory, 'echo.wasm');
+    writeFileSync(modulePath, Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]));
+    const sandboxed = wasmTool({
+      name: 'echo', description: 'Echo JSON input', input: z.object({ value: z.string() }),
+      modulePath, timeout: 2, memoryPages: 4,
+    });
+    assert.deepEqual(sandboxed.sandboxConfig, {
+      timeout_millis: 2000, memory_pages: 4, max_input_bytes: 1048576, max_output_bytes: 1048576,
+    });
+    assert.equal(Buffer.from(sandboxed.sandboxModule).toString('base64'), 'AGFzbQEAAAA=');
+    assert.throws(() => wasmTool({
+      name: 'bad', description: 'bad', input: z.object({}), modulePath, memoryPages: 1025,
+    }), /memoryPages/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

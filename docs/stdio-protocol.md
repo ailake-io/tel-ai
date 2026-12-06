@@ -37,7 +37,8 @@ O SDK escreve uma linha com estes campos:
     }
   },
   "tools": [
-    {"name": "research", "description": "Pesquisa especializada", "input_schema": {}, "delegates": true}
+    {"name": "research", "description": "Pesquisa especializada", "input_schema": {}, "delegates": true},
+    {"name": "echo", "description": "Sandbox WASM", "input_schema": {}, "sandbox_module": "AGFzbQEAAAABDAJgAX8Bf2ACf38BfgMDAgABBQQBAQEBBxgDBm1lbW9yeQIABWFsbG9jAAADcnVuAAEKEwIEAEEACwwAIACtQiCGIAGthAs=", "sandbox": {"timeout_millis": 5000, "memory_pages": 64}}
   ]
 }
 ```
@@ -54,7 +55,7 @@ O Engine envia uma linha para cada chamada:
 {"type":"tool.call","call_id":"tool-1","tool":"lookup","arguments":{"query":"status"},"delegation_depth":0,"max_delegation_depth":2,"remaining_steps":5,"remaining_output_tokens":1024}
 ```
 
-O SDK valida os argumentos e executa a função registrada no processo da aplicação. Ele responde com:
+Para uma tool normal, o SDK valida os argumentos e executa a função registrada no processo da aplicação. O campo opcional `sandbox_module` contém os bytes WASM codificados em Base64; quando presente, o Engine executa o módulo e não envia evento `tool.call` ao SDK. `sandbox` aceita `timeout_millis`, `memory_pages`, `max_input_bytes` e `max_output_bytes`; consulte o [guia do sandbox](sandbox.md). Tools normais respondem com:
 
 ```json
 {"type":"tool.result","call_id":"tool-1","output":{"status":"ok"}}
@@ -82,4 +83,4 @@ O subcomando `tel workflow` lê uma linha JSON por stdin e escreve a resposta JS
 
 ## MCP, Skills e recuperação
 
-MCP e retrievers são adaptados no processo do SDK para o formato de ferramentas do protocolo: o Engine não abre transportes MCP nem guarda credenciais de servidores. O app cliente mantém sessão/autorização e pode expor tools, resources e prompts MCP. Skills seguem o formato `SKILL.md`; o catálogo inicial contém apenas nome e descrição, e as instruções/referências são carregadas quando `activate_skill` é chamada. Os arquivos são limitados ao diretório da skill e scripts não são executados automaticamente.
+MCP e retrievers são adaptados no processo do SDK para o formato de ferramentas do protocolo: o Engine não abre transportes MCP nem guarda credenciais de servidores. O app cliente mantém sessão/autorização e pode expor tools, resources e prompts MCP. O vector store local roda dentro da aplicação que usa o SDK; seus resultados são enviados como saída da tool normal. Skills seguem o formato `SKILL.md`; o catálogo inicial contém apenas nome e descrição, e as instruções/referências são carregadas quando `activate_skill` é chamada. Os arquivos são limitados ao diretório da skill e scripts não são executados automaticamente.

@@ -96,6 +96,8 @@ Cada execução cria um workflow `pedido_demo@v1`, processa as etapas deste proc
 
 O diretório `examples/skills/resumo` é um exemplo de skill com recurso de apoio. Veja `docs/funcionalidades.md` para carregá-lo em um agente e para configurar MCP, RAG, memória, checkpoints, OTLP, providers, traces, replay e workflows distribuídos.
 
+O módulo [`wasm/echo_json.wasm`](wasm/echo_json.wasm) demonstra o ABI das tools sandboxed; os bindings Python/TypeScript e o limite de segurança estão em [`docs/sandbox.md`](../docs/sandbox.md). O vector store local com exemplos nos três SDKs está em [`docs/vector-store.md`](../docs/vector-store.md).
+
 Os exemplos de agentes imprimem o ID do trace. Inspecione e reproduza o trace sem chamar o modelo novamente:
 
 ```sh

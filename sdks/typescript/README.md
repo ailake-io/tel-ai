@@ -1,6 +1,6 @@
 # SDK TypeScript `@tel-ai/sdk`
 
-O SDK TypeScript oferece `Agent`, tools validadas por Zod, streaming, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. O Engine é Go; tools e handlers de workflow rodam no processo Node.js.
+O SDK TypeScript oferece `Agent`, tools validadas por Zod, tools sandboxed WASM, vector store local, streaming, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools JavaScript normais e handlers rodam no processo Node.js; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md) e [vector store](../../docs/vector-store.md).
 
 ## Executar a partir do repositório
 
