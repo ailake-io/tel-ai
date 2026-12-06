@@ -20,6 +20,8 @@ Para executar um agente sem tools a partir de um arquivo YAML/JSON, use `tel run
 
 `Provider.openai_compatible(...)` (Python), `Provider.openAICompatible(...)` (TypeScript) ou um provider que implemente `providers.Provider` (Go) conectam a Ollama, vLLM, llama.cpp e endpoints compatíveis. Há helpers específicos para OpenAI, OpenRouter, Anthropic, Cohere, Mistral, xAI, DeepSeek, Gemini, Bedrock, Vertex e Azure OpenAI.
 
+Configure `Provider.with_fallbacks(...)`/`Provider.withFallbacks(...)` ou `AgentConfig.Fallbacks` para tentar endpoints em ordem. Em streaming, o fallback só ocorre antes do primeiro fragmento. Consulte [fallback, aprovação e conversa entre agentes](agent-collaboration.md).
+
 Credenciais são lidas do ambiente, não de arquivos `.env` automaticamente. Os nomes padrão e diferenças de autenticação estão em [`integrations.md`](integrations.md). Os adapters com APIs próprias têm testes de protocolo; valide cada provider hospedado com sua conta, região e modelo antes de produção.
 
 ## Streaming e saída estruturada
@@ -83,7 +85,7 @@ Em Python/TypeScript, capture `AgentRunError` e passe seu `run_id`/`runId` para 
 
 ## Delegação e subagentes
 
-Use `subagent_tool`/`subagentTool` ou `tel.SubagentTool` para expor um segundo agente como tool. Configure `max_delegation_depth`/`maxDelegationDepth` maior que zero no agente pai. Os orçamentos restantes de passos e tokens são encaminhados ao filho; mantenha a profundidade pequena para limitar custo e ciclos.
+Use `subagent_tool`/`subagentTool` ou `tel.SubagentTool` para expor um segundo agente como tool. Configure `max_delegation_depth`/`maxDelegationDepth` maior que zero no agente pai. Os orçamentos restantes de passos e tokens são encaminhados ao filho; mantenha a profundidade pequena para limitar custo e ciclos. Agentes no mesmo processo também podem compartilhar uma sala com `InMemoryProjectConversation`. `require_approval`/`requireApproval` marca tools que aguardam a decisão da aplicação antes da execução.
 
 ## Workflows duráveis distribuídos
 

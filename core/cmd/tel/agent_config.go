@@ -64,6 +64,8 @@ type agentFileProvider struct {
 	Project      string                 `json:"project,omitempty" yaml:"project,omitempty"`
 	Location     string                 `json:"location,omitempty" yaml:"location,omitempty"`
 	APIVersion   string                 `json:"api_version,omitempty" yaml:"api_version,omitempty"`
+	Fallbacks    []agentFileProvider    `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
+	Model        string                 `json:"model,omitempty" yaml:"model,omitempty"`
 }
 
 func runConfiguredAgent(args []string) error {
@@ -107,19 +109,7 @@ func runConfiguredAgent(args []string) error {
 		return errors.New("max_retries cannot exceed 9")
 	}
 
-	apiKey := ""
-	if config.Provider.APIKeyEnv != "" {
-		apiKey = os.Getenv(config.Provider.APIKeyEnv)
-		if apiKey == "" {
-			return fmt.Errorf("provider credential environment variable %q is empty", config.Provider.APIKeyEnv)
-		}
-	}
-	provider, err := newProvider(stdioProviderConfig{
-		Type: config.Provider.Type, Name: config.Provider.Name, BaseURL: config.Provider.BaseURL,
-		APIKeyEnv: config.Provider.APIKeyEnv, Capabilities: config.Provider.Capabilities,
-		Region: config.Provider.Region, Project: config.Provider.Project,
-		Location: config.Provider.Location, APIVersion: config.Provider.APIVersion,
-	}, apiKey)
+	provider, err := configuredProvider(stdioProviderConfigFromFile(config.Provider))
 	if err != nil {
 		return err
 	}
@@ -189,6 +179,19 @@ func runConfiguredAgent(args []string) error {
 	}
 	fmt.Fprintln(os.Stderr, "run_id:", result.RunID)
 	return nil
+}
+
+func stdioProviderConfigFromFile(config agentFileProvider) stdioProviderConfig {
+	result := stdioProviderConfig{
+		Type: config.Type, Name: config.Name, BaseURL: config.BaseURL,
+		APIKeyEnv: config.APIKeyEnv, Capabilities: config.Capabilities,
+		Region: config.Region, Project: config.Project, Location: config.Location,
+		APIVersion: config.APIVersion, Model: config.Model,
+	}
+	for _, fallback := range config.Fallbacks {
+		result.Fallbacks = append(result.Fallbacks, stdioProviderConfigFromFile(fallback))
+	}
+	return result
 }
 
 func readAgentFileConfig(path string) (agentFileConfig, error) {

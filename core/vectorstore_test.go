@@ -49,6 +49,26 @@ func TestFileVectorStorePersistsAndSearchesCosineSimilarity(t *testing.T) {
 	}
 }
 
+func TestFileVectorStoreFiltersMetadataBeforeRanking(t *testing.T) {
+	store, err := NewFileVectorStore(filepath.Join(t.TempDir(), "vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Upsert(context.Background(), []VectorRecord{
+		{ID: "other", Text: "other tenant", Vector: []float64{1, 0}, Metadata: map[string]any{"tenant": "other"}},
+		{ID: "target", Text: "target tenant", Vector: []float64{0.8, 0.2}, Metadata: map[string]any{"tenant": "target", "active": true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := store.SearchVectorFiltered(context.Background(), []float64{1, 0}, 5, VectorMetadataFilter{"tenant": "target", "active": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 || matches[0].Document.ID != "target" {
+		t.Fatalf("filtered matches = %+v", matches)
+	}
+}
+
 func TestFileVectorStoreValidatesVectorsAndDimensions(t *testing.T) {
 	store, err := NewFileVectorStore(filepath.Join(t.TempDir(), "vectors.json"))
 	if err != nil {

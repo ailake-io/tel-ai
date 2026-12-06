@@ -35,6 +35,7 @@ As APIs compartilham estes conceitos:
 - `run`: executa um turno; Python e TypeScript são assíncronos e Go recebe `context.Context`.
 - Tools tipadas: o SDK valida argumentos e executa funções locais; chamadas independentes podem ser concorrentes.
 - `Thread`: mantém histórico de conversa local em Python/TypeScript; Go expõe `RunInThread` com `ConversationStore`.
+- Fallbacks, callbacks de aprovação e salas de mensagens entre agentes estão disponíveis nos três SDKs; os stores de conversa podem ser adaptados para persistência compartilhada.
 - Checkpoints e workflows PostgreSQL: persistem estado de execução e etapas para recuperação entre processos.
 
 Os guias [`funcionalidades`](funcionalidades.md), [`integrações`](integrations.md) e [`protocolo local`](stdio-protocol.md) descrevem os recursos e limites compartilhados.

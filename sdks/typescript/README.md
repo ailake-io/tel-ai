@@ -1,6 +1,6 @@
 # SDK TypeScript `@tel-ai/sdk`
 
-O SDK TypeScript oferece `Agent`, tools validadas por Zod, tools sandboxed WASM, vector store local, streaming, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools JavaScript normais e handlers rodam no processo Node.js; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md) e [vector store](../../docs/vector-store.md).
+O SDK TypeScript oferece `Agent`, fallback de providers, aprovação explícita de tools, sala compartilhada entre agentes, tools validadas por Zod, sandbox WASM, vector store local com filtros, streaming, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools JavaScript normais e handlers rodam no processo Node.js; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md), [vector store](../../docs/vector-store.md) e [colaboração](../../docs/agent-collaboration.md).
 
 ## Executar a partir do repositório
 

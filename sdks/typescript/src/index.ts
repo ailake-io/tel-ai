@@ -22,9 +22,21 @@ export interface ProviderConfig {
     tool_calling: boolean;
     structured_output: boolean;
   };
+  fallbacks?: ProviderFallbackConfig[];
+}
+
+export interface ProviderFallbackConfig {
+  provider: ProviderConfig;
+  model?: string;
 }
 
 export const Provider = {
+  withFallbacks(primary: ProviderConfig, ...fallbacks: Array<ProviderConfig | ProviderFallbackConfig>): ProviderConfig {
+    if (!fallbacks.length) return primary;
+    const normalized = fallbacks.map((fallback) => 'provider' in fallback ? fallback : { provider: fallback });
+    if (normalized.some((fallback) => fallback.provider.fallbacks?.length)) throw new Error('nested provider fallbacks are not supported');
+    return { ...primary, fallbacks: [...(primary.fallbacks ?? []), ...normalized] };
+  },
   openAICompatible(config: {
     baseURL: string;
     name?: string;
@@ -267,10 +279,15 @@ export interface ToolDefinition<TInput extends z.ZodType = z.ZodType> {
     max_input_bytes: number;
     max_output_bytes: number;
   };
+  requiresApproval?: boolean;
 }
 
 export function tool<TInput extends z.ZodType>(definition: ToolDefinition<TInput>): ToolDefinition<TInput> {
   return definition;
+}
+
+export function requireApproval<TInput extends z.ZodType>(definition: ToolDefinition<TInput>): ToolDefinition<TInput> {
+  return { ...definition, requiresApproval: true };
 }
 
 export function wasmTool<TInput extends z.ZodType>(options: {
@@ -330,6 +347,70 @@ export class AgentRunError extends Error {
 export interface ConversationMessage {
   role: 'user' | 'assistant';
   content: string;
+}
+
+export interface ProjectMessage {
+  id: number;
+  sender: string;
+  recipient?: string;
+  content: string;
+  created_at: string;
+}
+
+/** Thread-safe project room for agents hosted by the same Node.js process. */
+export interface ProjectConversationStore {
+  send(sender: string, content: string, recipient?: string): ProjectMessage | Promise<ProjectMessage>;
+  read(reader: string, afterId?: number, limit?: number): ProjectMessage[] | Promise<ProjectMessage[]>;
+}
+
+export class InMemoryProjectConversation implements ProjectConversationStore {
+  private nextId = 0;
+  private messages: ProjectMessage[] = [];
+
+  constructor(private readonly maxMessages = 10000) {
+    if (!Number.isInteger(maxMessages) || maxMessages < 1) throw new Error('maxMessages must be a positive integer');
+  }
+
+  send(sender: string, content: string, recipient?: string): ProjectMessage {
+    if (!sender.trim() || !content.trim() || Buffer.byteLength(content, 'utf8') > 64 * 1024) {
+      throw new Error('project message requires a sender and content up to 64 KiB');
+    }
+    const message: ProjectMessage = {
+      id: ++this.nextId, sender, content, created_at: new Date().toISOString(),
+      ...(recipient ? { recipient } : {}),
+    };
+    this.messages.push(message);
+    this.messages = this.messages.slice(-this.maxMessages);
+    return { ...message };
+  }
+
+  read(reader: string, afterId = 0, limit = 50): ProjectMessage[] {
+    if (!reader.trim()) throw new Error('reader agent ID is required');
+    if (!Number.isInteger(afterId) || afterId < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      throw new Error('afterId must be non-negative and limit must be between 1 and 100');
+    }
+    return this.messages.filter((message) => message.id > afterId &&
+      (!message.recipient || message.recipient === reader || message.sender === reader))
+      .slice(0, limit).map((message) => ({ ...message }));
+  }
+}
+
+export function projectConversationTools(room: ProjectConversationStore, agentId: string): ToolDefinition[] {
+  if (!agentId.trim()) throw new Error('agentId is required');
+  return [
+    {
+      name: 'send_project_message',
+      description: 'Send a message to one agent or broadcast to the project room.',
+      input: z.object({ recipient: z.string().optional(), content: z.string().min(1) }),
+      execute: async ({ recipient, content }: { recipient?: string; content: string }) => room.send(agentId, content, recipient),
+    },
+    {
+      name: 'read_project_conversation',
+      description: 'Read project-room messages visible to this agent.',
+      input: z.object({ after_id: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(100).optional() }),
+      execute: async ({ after_id, limit }: { after_id?: number; limit?: number }) => room.read(agentId, after_id ?? 0, limit ?? 50),
+    },
+  ];
 }
 
 export class FileMemoryStore {
@@ -578,6 +659,7 @@ export interface AgentConfig<TOutput extends z.ZodType = z.ZodType> {
   maxRetries?: number;
   retryInitialBackoff?: number;
   retryMaxBackoff?: number;
+  approveTool?: (request: { tool: string; arguments: Record<string, unknown>; callId: string }) => boolean | Promise<boolean>;
 }
 
 interface ToolCallEvent {
@@ -589,6 +671,7 @@ interface ToolCallEvent {
   max_delegation_depth?: number;
   remaining_steps?: number;
   remaining_output_tokens?: number;
+  requires_approval?: boolean;
 }
 
 interface EngineResult {
@@ -708,12 +791,16 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
         location: provider.location,
         api_version: provider.apiVersion,
         capabilities: provider.capabilities,
+        fallbacks: provider.fallbacks?.map(({ provider: fallback, model }) => ({
+          ...(({ fallbacks: _nested, ...flat }) => flat)(fallback), model,
+        })),
       },
       tools: (this.config.tools ?? []).map((item) => ({
         name: item.name,
         description: item.description,
         input_schema: z.toJSONSchema(item.input),
         delegates: item.subagent !== undefined,
+        requires_approval: item.requiresApproval,
         sandbox_module: item.sandboxModule ? Buffer.from(item.sandboxModule).toString('base64') : undefined,
         sandbox: item.sandboxConfig,
       })),
@@ -794,9 +881,16 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
     const stdin = child.stdin;
     if (!stdin) throw new Error('tel engine input stream is closed');
     const selected = tools.get(event.tool);
+    let approved = false;
     try {
       if (!selected) throw new Error(`tool ${event.tool} is not registered`);
       const parsed = selected.input.parse(event.arguments);
+      if (selected.requiresApproval || event.requires_approval) {
+        if (!this.config.approveTool) throw new Error(`tool ${selected.name} requires approval but no approveTool callback is configured`);
+        const allowed = await this.config.approveTool({ tool: selected.name, arguments: parsed as Record<string, unknown>, callId: event.call_id });
+        if (allowed !== true) throw new Error(`tool ${selected.name} was denied`);
+        approved = true;
+      }
       if (selected.subagent) {
         const depth = event.delegation_depth ?? 0;
         const maximum = event.max_delegation_depth ?? this.config.maxDelegationDepth ?? 0;
@@ -817,15 +911,17 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
           output: { output: child.output, trace_id: child.traceId },
           delegated: true, steps: child.steps,
           usage: { input_tokens: child.usage.inputTokens, output_tokens: child.usage.outputTokens },
+          ...(approved ? { approved: true } : {}),
         });
         return;
       }
       const output = await selected.execute(parsed as never);
-      await writeLine(stdin, { type: 'tool.result', call_id: event.call_id, output });
+      await writeLine(stdin, { type: 'tool.result', call_id: event.call_id, output, ...(approved ? { approved: true } : {}) });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await writeLine(stdin, {
         type: 'tool.result', call_id: event.call_id, error: message,
+        ...(approved ? { approved: true } : {}),
         ...(selected?.subagent ? {
           delegated: true,
           steps: event.remaining_steps ?? 0,
@@ -923,13 +1019,17 @@ export class FileVectorStore {
     this.records = updated;
   }
 
-  search(vector: number[], topK = 5): VectorMatch[] {
+  search(
+    vector: number[], topK = 5,
+    metadataFilter?: Record<string, string | number | boolean | null>,
+  ): VectorMatch[] {
     if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new Error('topK must be between 1 and 100');
     const queryNorm = this.norm(vector);
     if (!this.dimension || vector.length !== this.dimension) {
       throw new Error(`query vector dimension ${vector.length} does not match index dimension ${this.dimension}`);
     }
-    return [...this.records.values()].map((record) => {
+    return [...this.records.values()].filter((record) => !metadataFilter ||
+      Object.entries(metadataFilter).every(([key, expected]) => record.metadata?.[key] === expected)).map((record) => {
       const score = record.vector.reduce((sum, value, index) => sum + vector[index] * value, 0) /
         (queryNorm * this.norm(record.vector));
       return {
@@ -985,10 +1085,13 @@ export class FileVectorStore {
 export function vectorRetrieverTool(
   store: FileVectorStore,
   embed: (query: string) => number[] | Promise<number[]>,
-  options: { name?: string; description?: string; topK?: number } = {},
+  options: {
+    name?: string; description?: string; topK?: number;
+    metadataFilter?: Record<string, string | number | boolean | null>;
+  } = {},
 ): ToolDefinition<z.ZodObject> {
   const topK = options.topK ?? 5;
-  return retrieverTool(async (query) => store.search(await embed(query), topK), { ...options, topK });
+  return retrieverTool(async (query) => store.search(await embed(query), topK, options.metadataFilter), { ...options, topK });
 }
 
 export interface MCPClientLike {

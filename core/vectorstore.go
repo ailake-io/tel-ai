@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -29,6 +30,10 @@ type VectorMatch struct {
 	Score    float64  `json:"score"`
 }
 
+// VectorMetadataFilter matches exact scalar values in record metadata. Every
+// supplied key must match (logical AND); an empty filter matches all records.
+type VectorMetadataFilter map[string]any
+
 // VectorSearchStore is the storage contract used by VectorStoreRetriever.
 type VectorSearchStore interface {
 	Upsert(context.Context, []VectorRecord) error
@@ -43,8 +48,9 @@ type Embedder interface {
 
 // VectorStoreRetriever adapts an embedder and vector store to Retriever.
 type VectorStoreRetriever struct {
-	Store    VectorSearchStore
-	Embedder Embedder
+	Store          VectorSearchStore
+	Embedder       Embedder
+	MetadataFilter VectorMetadataFilter
 }
 
 func (r VectorStoreRetriever) Search(ctx context.Context, query string, limit uint32) ([]Document, error) {
@@ -55,7 +61,17 @@ func (r VectorStoreRetriever) Search(ctx context.Context, query string, limit ui
 	if err != nil {
 		return nil, fmt.Errorf("embed retrieval query: %w", err)
 	}
-	matches, err := r.Store.SearchVector(ctx, vector, limit)
+	var matches []VectorMatch
+	if filtered, ok := r.Store.(interface {
+		SearchVectorFiltered(context.Context, []float64, uint32, VectorMetadataFilter) ([]VectorMatch, error)
+	}); ok {
+		matches, err = filtered.SearchVectorFiltered(ctx, vector, limit, r.MetadataFilter)
+	} else {
+		if len(r.MetadataFilter) > 0 {
+			return nil, errors.New("configured vector store does not support metadata filters")
+		}
+		matches, err = r.Store.SearchVector(ctx, vector, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -175,6 +191,12 @@ func (s *FileVectorStore) Delete(ctx context.Context, ids []string) error {
 
 // SearchVector returns the nearest records by cosine similarity, highest first.
 func (s *FileVectorStore) SearchVector(ctx context.Context, vector []float64, topK uint32) ([]VectorMatch, error) {
+	return s.SearchVectorFiltered(ctx, vector, topK, nil)
+}
+
+// SearchVectorFiltered returns cosine-ranked records matching exact metadata
+// values. Filter keys are combined with logical AND.
+func (s *FileVectorStore) SearchVectorFiltered(ctx context.Context, vector []float64, topK uint32, filter VectorMetadataFilter) ([]VectorMatch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -194,6 +216,9 @@ func (s *FileVectorStore) SearchVector(ctx context.Context, vector []float64, to
 	for _, record := range s.records {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if !matchesVectorMetadata(record.Metadata, filter) {
+			continue
 		}
 		candidateNorm, err := vectorNorm(record.Vector)
 		if err != nil {
@@ -218,6 +243,42 @@ func (s *FileVectorStore) SearchVector(ctx context.Context, vector []float64, to
 		matches = matches[:topK]
 	}
 	return matches, nil
+}
+
+func matchesVectorMetadata(metadata map[string]any, filter VectorMetadataFilter) bool {
+	for key, expected := range filter {
+		actual, ok := metadata[key]
+		if !ok || !vectorMetadataEqual(actual, expected) {
+			return false
+		}
+	}
+	return true
+}
+
+func vectorMetadataEqual(actual, expected any) bool {
+	if reflect.DeepEqual(actual, expected) {
+		return true
+	}
+	actualNumber, actualOK := metadataNumber(actual)
+	expectedNumber, expectedOK := metadataNumber(expected)
+	return actualOK && expectedOK && actualNumber == expectedNumber
+}
+
+func metadataNumber(value any) (float64, bool) {
+	if value == nil {
+		return 0, false
+	}
+	reflected := reflect.ValueOf(value)
+	switch reflected.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return float64(reflected.Int()), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return float64(reflected.Uint()), true
+	case reflect.Float32, reflect.Float64:
+		return reflected.Float(), true
+	default:
+		return 0, false
+	}
 }
 
 func (s *FileVectorStore) writeIndex(dimension int, records map[string]VectorRecord) error {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Agent, FileMemoryStore, FileVectorStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, readMCPResource, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
+import { Agent, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, Provider, WorkflowWorker, getMCPprompt, loadSkills, projectConversationTools, readMCPResource, requireApproval, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -42,6 +42,54 @@ test('Agent validates positive runtime limits', () => {
   assert.equal(Provider.deepseek().capabilities.structured_output, false);
   assert.equal(Provider.bedrock().capabilities.streaming, true);
   assert.equal(Provider.vertex({ project: 'project' }).capabilities.streaming, true);
+  const withFallback = Provider.withFallbacks(
+    Provider.openAICompatible({ baseURL: 'http://primary/v1' }),
+    { provider: Provider.openRouter(), model: 'openrouter/model-id' },
+  );
+  assert.equal(withFallback.fallbacks?.[0].provider.name, 'openrouter');
+  assert.equal(withFallback.fallbacks?.[0].model, 'openrouter/model-id');
+});
+
+test('project conversation tools let agents exchange direct messages', async () => {
+  const room = new InMemoryProjectConversation();
+  const workerTools = projectConversationTools(room, 'worker');
+  const reviewerTools = projectConversationTools(room, 'reviewer');
+  await workerTools[0].execute(workerTools[0].input.parse({ recipient: 'reviewer', content: 'Parser is ready for review.' }));
+  const received = await reviewerTools[1].execute(reviewerTools[1].input.parse({}));
+  assert.equal(received[0].sender, 'worker');
+  assert.equal(received[0].content, 'Parser is ready for review.');
+  assert.deepEqual(room.read('other'), []);
+  const protectedTool = requireApproval(tool({ name: 'delete_file', description: 'Delete a file.', input: z.object({ path: z.string() }), execute: () => true }));
+  assert.equal(protectedTool.requiresApproval, true);
+});
+
+test('project conversation bounds in-memory message retention', () => {
+  const room = new InMemoryProjectConversation(2);
+  room.send('agent', 'one');
+  room.send('agent', 'two');
+  room.send('agent', 'three');
+  assert.deepEqual(room.read('agent').map(({ id }) => id), [2, 3]);
+});
+
+test('approval callback gates protected TypeScript tools', async () => {
+  let calls = 0;
+  const protectedTool = requireApproval(tool({
+    name: 'change_setting', description: 'Change a setting.', input: z.object({ value: z.string() }),
+    execute: ({ value }) => { calls++; return { saved: value }; },
+  }));
+  const event = { type: 'tool.call', call_id: 'call-1', tool: 'change_setting', arguments: { value: 'new' }, requires_approval: true };
+  const invoke = async (allowed) => {
+    const writes = [];
+    const child = { stdin: { write(data, callback) { writes.push(JSON.parse(data)); callback?.(); } } };
+    const agent = new Agent({ model: 'local', instructions: 'Review.', approveTool: () => allowed });
+    await agent.answerTool(child, event, new Map([[protectedTool.name, protectedTool]]), new AbortController().signal);
+    return writes[0];
+  };
+  const denied = await invoke(false);
+  const approved = await invoke(true);
+  assert.match(denied.error, /denied/);
+  assert.equal(approved.approved, true);
+  assert.equal(calls, 1);
 });
 
 test('durable workflow worker executes versioned steps and commits outputs', async () => {
@@ -272,6 +320,20 @@ test('file vector store can delete from an empty index and reopen it', () => {
     store.delete(['one']);
     const reopened = new FileVectorStore(path);
     assert.deepEqual(reopened.search([1, 0]), []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('file vector store filters metadata before ranking results', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tel-vectors-'));
+  try {
+    const store = new FileVectorStore(join(directory, 'index.json'));
+    store.upsert([
+      { id: 'other', text: 'other tenant', vector: [1, 0], metadata: { tenant: 'other' } },
+      { id: 'target', text: 'target tenant', vector: [0.8, 0.2], metadata: { tenant: 'target', active: true } },
+    ]);
+    assert.deepEqual(store.search([1, 0], 5, { tenant: 'target', active: true }).map(({ id }) => id), ['target']);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, Provider, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, read_mcp_resource, retriever_tool, subagent_tool, tool, tools_from_mcp, vector_retriever_tool, wasm_tool
+from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, Provider, ProviderFallback, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, project_conversation_tools, read_mcp_resource, require_approval, retriever_tool, subagent_tool, tool, tools_from_mcp, vector_retriever_tool, wasm_tool
 
 
 class SDKTests(unittest.TestCase):
@@ -235,13 +235,21 @@ class SDKTests(unittest.TestCase):
             async def spawn(*args, **kwargs):
                 return FakeProcess()
 
-            agent = Agent(model="local", instructions="Resume.")
+            agent = Agent(
+                model="local", instructions="Resume.",
+                provider=Provider.with_fallbacks(
+                    Provider.openai_compatible("http://primary/v1", name="primary"),
+                    ProviderFallback(Provider.openrouter(), model="openrouter/model-id"),
+                ),
+            )
             with patch.object(Agent, "_engine_path", return_value="/fake/tel"), patch("asyncio.create_subprocess_exec", spawn):
                 result = await agent.resume("run-456")
             return captured["request"], result
 
         request, result = asyncio.run(exercise())
         self.assertEqual(request["resume_run_id"], "run-456")
+        self.assertEqual(request["provider"]["fallbacks"][0]["name"], "openrouter")
+        self.assertEqual(request["provider"]["fallbacks"][0]["model"], "openrouter/model-id")
         self.assertEqual(result.trace_id, "run-456")
         self.assertEqual(result.output, "ok")
 
@@ -425,6 +433,81 @@ class SDKTests(unittest.TestCase):
             store.delete(["one"])
             reopened = FileVectorStore(path)
             self.assertEqual(reopened.search([1, 0]), [])
+
+    def test_file_vector_store_filters_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = FileVectorStore(Path(directory) / "vectors.json")
+            store.upsert([
+                {"id": "other", "text": "other tenant", "vector": [1, 0], "metadata": {"tenant": "other"}},
+                {"id": "target", "text": "target tenant", "vector": [0.8, 0.2], "metadata": {"tenant": "target", "active": True}},
+            ])
+            results = store.search([1, 0], metadata_filter={"tenant": "target", "active": True})
+            self.assertEqual([item["id"] for item in results], ["target"])
+
+    def test_project_conversation_tools_share_messages_between_agents(self):
+        room = InMemoryProjectConversation()
+        worker_tools = project_conversation_tools(room, "worker")
+        reviewer_tools = project_conversation_tools(room, "reviewer")
+        async def exercise():
+            sent = await worker_tools[0].execute(**worker_tools[0].input_model.model_validate({
+                "recipient": "reviewer", "content": "Parser is implemented; please review edge cases."
+            }).model_dump())
+            received = await reviewer_tools[1].execute(**reviewer_tools[1].input_model.model_validate({}).model_dump())
+            other_tool = project_conversation_tools(room, "other")[1]
+            other = await other_tool.execute(**other_tool.input_model.model_validate({}).model_dump())
+            return sent, received, other
+        sent, received, other = asyncio.run(exercise())
+        self.assertEqual(sent["sender"], "worker")
+        self.assertEqual([message["content"] for message in received], ["Parser is implemented; please review edge cases."])
+        self.assertEqual(other, [])
+
+    def test_project_conversation_bounds_retained_messages(self):
+        room = InMemoryProjectConversation(max_messages=2)
+        room.send("agent", "one")
+        room.send("agent", "two")
+        room.send("agent", "three")
+        self.assertEqual([message["id"] for message in room.read("agent")], [2, 3])
+
+    def test_provider_fallback_helper_keeps_order_and_approval_helper_marks_tool(self):
+        primary = Provider.openai_compatible("http://primary/v1", name="primary")
+        backup = Provider.openrouter()
+        configured = Provider.with_fallbacks(primary, ProviderFallback(backup, model="openrouter/model"))
+        self.assertEqual([(item.provider.name, item.model) for item in configured.fallbacks], [("openrouter", "openrouter/model")])
+        selected = require_approval(tool(lambda value: value))
+        self.assertTrue(selected.requires_approval)
+
+    def test_protected_tool_waits_for_approval_callback(self):
+        calls = []
+        def change_setting(value: str):
+            calls.append(value)
+            return {"saved": value}
+        selected = require_approval(tool(change_setting))
+
+        class FakeStdin:
+            def __init__(self):
+                self.data = b""
+            def write(self, data):
+                self.data += data
+            async def drain(self):
+                return None
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = FakeStdin()
+
+        event = {"call_id": "call-1", "tool": "change_setting", "arguments": {"value": "new"}, "requires_approval": True}
+        async def exercise():
+            denied = FakeProcess()
+            await Agent(model="local", instructions="Review.", approve_tool=lambda _request: False)._answer_tool(denied, event, {selected.name: selected})
+            allowed = FakeProcess()
+            async def approve(_request):
+                return True
+            await Agent(model="local", instructions="Review.", approve_tool=approve)._answer_tool(allowed, event, {selected.name: selected})
+            return json.loads(denied.stdin.data), json.loads(allowed.stdin.data)
+        denied, allowed = asyncio.run(exercise())
+        self.assertIn("denied", denied["error"])
+        self.assertTrue(allowed["approved"])
+        self.assertEqual(calls, ["new"])
 
     def test_vector_retriever_uses_embedding_callback(self):
         with tempfile.TemporaryDirectory() as directory:

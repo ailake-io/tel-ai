@@ -1,6 +1,6 @@
 # SDK Python `tel-ai`
 
-O SDK Python oferece `Agent`, tools tipadas via type hints/Pydantic, tools sandboxed WASM, vector store local, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools Python normais e handlers continuam no processo Python; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md) e [vector store](../../docs/vector-store.md).
+O SDK Python oferece `Agent`, fallback de providers, aprovação explícita de tools, sala compartilhada entre agentes, tools tipadas via type hints/Pydantic, sandbox WASM, vector store local com filtros, threads, checkpoints, Agent Skills, MCP adapters e `WorkflowWorker`. Tools Python normais e handlers continuam no processo Python; módulos WASM são executados pelo Engine. Consulte os guias de [sandbox](../../docs/sandbox.md), [vector store](../../docs/vector-store.md) e [colaboração](../../docs/agent-collaboration.md).
 
 ## Executar a partir do repositório
 

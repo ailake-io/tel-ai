@@ -20,12 +20,12 @@ func TestReadAgentFileConfigJSONAndYAML(t *testing.T) {
 		{
 			name: "JSON",
 			ext:  ".json",
-			body: `{"version":1,"model":"fixture-model","instructions":"Be concise.","provider":{"type":"openai-compatible","base_url":"http://localhost:1234/v1","capabilities":{"streaming":true}},"output_schema":{"type":"object","properties":{"answer":{"type":"string"}}}}`,
+			body: `{"version":1,"model":"fixture-model","instructions":"Be concise.","provider":{"type":"openai-compatible","base_url":"http://localhost:1234/v1","capabilities":{"streaming":true},"fallbacks":[{"type":"anthropic","model":"claude-fallback"}]},"output_schema":{"type":"object","properties":{"answer":{"type":"string"}}}}`,
 		},
 		{
 			name: "YAML",
 			ext:  ".yaml",
-			body: "version: 1\nmodel: fixture-model\ninstructions: Be concise.\nprovider:\n  type: openai-compatible\n  base_url: http://localhost:1234/v1\n  capabilities:\n    streaming: true\noutput_schema:\n  type: object\n  properties:\n    answer:\n      type: string\n",
+			body: "version: 1\nmodel: fixture-model\ninstructions: Be concise.\nprovider:\n  type: openai-compatible\n  base_url: http://localhost:1234/v1\n  capabilities:\n    streaming: true\n  fallbacks:\n    - type: anthropic\n      model: claude-fallback\noutput_schema:\n  type: object\n  properties:\n    answer:\n      type: string\n",
 		},
 	}
 	for _, test := range tests {
@@ -40,6 +40,9 @@ func TestReadAgentFileConfigJSONAndYAML(t *testing.T) {
 			}
 			if config.Model != "fixture-model" || config.Provider.BaseURL != "http://localhost:1234/v1" {
 				t.Fatalf("decoded config = %+v", config)
+			}
+			if len(config.Provider.Fallbacks) != 1 || config.Provider.Fallbacks[0].Model != "claude-fallback" {
+				t.Fatalf("provider fallbacks = %+v", config.Provider.Fallbacks)
 			}
 			var schema map[string]any
 			if err := json.Unmarshal(config.OutputSchema, &schema); err != nil {

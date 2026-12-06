@@ -14,7 +14,8 @@ import shutil
 import threading
 import sys
 import tempfile
-from dataclasses import dataclass
+from datetime import datetime, timezone
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, TypeVar, get_type_hints
 
@@ -36,6 +37,15 @@ class Provider:
     project: str | None = None
     location: str | None = None
     api_version: str | None = None
+    fallbacks: tuple["ProviderFallback", ...] = ()
+
+    @classmethod
+    def with_fallbacks(cls, primary: "Provider", *fallbacks: "Provider | ProviderFallback") -> "Provider":
+        """Try providers in order; ProviderFallback can map a provider model ID."""
+        normalized = tuple(item if isinstance(item, ProviderFallback) else ProviderFallback(item) for item in fallbacks)
+        if any(fallback.provider.fallbacks for fallback in normalized):
+            raise ValueError("nested provider fallbacks are not supported")
+        return replace(primary, fallbacks=(*primary.fallbacks, *normalized))
 
     @classmethod
     def openai_compatible(
@@ -135,6 +145,12 @@ class Provider:
 
 
 @dataclass(frozen=True)
+class ProviderFallback:
+    provider: Provider
+    model: str | None = None
+
+
+@dataclass(frozen=True)
 class Tool:
     name: str
     description: str
@@ -144,6 +160,7 @@ class Tool:
     subagent: "Agent | None" = None
     sandbox_module: bytes | None = None
     sandbox_config: dict[str, int] | None = None
+    requires_approval: bool = False
 
 
 def tool(function: F) -> Tool:
@@ -162,6 +179,73 @@ def tool(function: F) -> Tool:
         **fields,
     )
     return Tool(function.__name__, inspect.getdoc(function) or "", input_model.model_json_schema(), input_model, function)
+
+
+def require_approval(selected: Tool) -> Tool:
+    """Return a copy of a tool that must be approved before it executes."""
+    return replace(selected, requires_approval=True)
+
+
+class InMemoryProjectConversation:
+    """Thread-safe project room shared by agents in one application process."""
+
+    def __init__(self, max_messages: int = 10000) -> None:
+        if max_messages <= 0:
+            raise ValueError("max_messages must be positive")
+        self._lock = threading.RLock()
+        self._next_id = 0
+        self._max_messages = max_messages
+        self._messages: list[dict[str, Any]] = []
+
+    def send(self, sender: str, content: str, recipient: str | None = None) -> dict[str, Any]:
+        if not sender or not content or len(content.encode("utf-8")) > 64 * 1024:
+            raise ValueError("project message requires a sender and content up to 64 KiB")
+        with self._lock:
+            self._next_id += 1
+            message = {
+                "id": self._next_id, "sender": sender, "content": content,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if recipient:
+                message["recipient"] = recipient
+            self._messages.append(message)
+            self._messages = self._messages[-self._max_messages:]
+            return dict(message)
+
+    def read(self, reader: str, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if not reader:
+            raise ValueError("reader agent ID is required")
+        if not 1 <= limit <= 100:
+            raise ValueError("message limit must be between 1 and 100")
+        with self._lock:
+            return [dict(message) for message in self._messages
+                    if message["id"] > after_id and (message.get("recipient") in (None, reader) or message["sender"] == reader)][:limit]
+
+
+def project_conversation_tools(room: Any, agent_id: str) -> list[Tool]:
+    """Create send/read tools for an agent that shares the supplied project room."""
+    if not agent_id.strip():
+        raise ValueError("agent_id is required")
+    send_input = create_model(
+        "SendProjectMessageInput", recipient=(str | None, None), content=(str, ...),
+        __config__=ConfigDict(extra="forbid"),
+    )
+    read_input = create_model(
+        "ReadProjectConversationInput", after_id=(int, 0), limit=(int, 50),
+        __config__=ConfigDict(extra="forbid"),
+    )
+    async def send_message(recipient: str | None = None, content: str = "") -> dict[str, Any]:
+        result = room.send(agent_id, content, recipient)
+        return await result if inspect.isawaitable(result) else result
+    async def read_messages(after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        result = room.read(agent_id, after_id, limit)
+        return await result if inspect.isawaitable(result) else result
+    return [
+        Tool("send_project_message", "Send a message to one agent or broadcast to the project room.",
+             send_input.model_json_schema(), send_input, send_message),
+        Tool("read_project_conversation", "Read project-room messages visible to this agent.",
+             read_input.model_json_schema(), read_input, read_messages),
+    ]
 
 
 def wasm_tool(
@@ -640,6 +724,7 @@ class Agent:
         max_retries: int = 0,
         retry_initial_backoff: float = 0.1,
         retry_max_backoff: float = 2.0,
+        approve_tool: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         if max_steps <= 0 or max_output_tokens <= 0 or max_parallel_tools <= 0 or timeout <= 0 or max_delegation_depth < 0 or not 0 <= max_retries <= 9 or retry_initial_backoff <= 0 or retry_max_backoff < retry_initial_backoff:
             raise ValueError("max_steps, max_output_tokens, max_parallel_tools, and timeout must be positive")
@@ -678,6 +763,7 @@ class Agent:
         self.max_retries = max_retries
         self.retry_initial_backoff = retry_initial_backoff
         self.retry_max_backoff = retry_max_backoff
+        self.approve_tool = approve_tool
         if any(item.subagent is not None for item in self.tools) and max_delegation_depth == 0:
             raise ValueError("subagent tools require max_delegation_depth > 0")
 
@@ -735,6 +821,7 @@ class Agent:
                 "description": item.description,
                 "input_schema": item.input_schema,
                 "delegates": item.subagent is not None,
+                "requires_approval": item.requires_approval,
             }
             if item.sandbox_module is not None:
                 wire_tool["sandbox_module"] = base64.b64encode(item.sandbox_module).decode("ascii")
@@ -775,6 +862,21 @@ class Agent:
                 "project": self.provider.project,
                 "location": self.provider.location,
                 "api_version": self.provider.api_version,
+                "fallbacks": [
+                    {
+                        "type": fallback.provider.protocol, "name": fallback.provider.name,
+                        "base_url": fallback.provider.base_url, "api_key_env": fallback.provider.api_key_env,
+                        "capabilities": {
+                            "streaming": fallback.provider.streaming,
+                            "tool_calling": fallback.provider.tool_calling,
+                            "structured_output": fallback.provider.structured_output,
+                        },
+                        "region": fallback.provider.region, "project": fallback.provider.project,
+                        "location": fallback.provider.location, "api_version": fallback.provider.api_version,
+                        "model": fallback.model,
+                    }
+                    for fallback in self.provider.fallbacks
+                ],
             },
             "tools": wire_tools,
         }
@@ -858,12 +960,22 @@ class Agent:
 
     async def _answer_tool(self, process: asyncio.subprocess.Process, event: dict[str, Any], tools: dict[str, Tool]) -> None:
         assert process.stdin
+        approved = False
         try:
             selected = tools[event["tool"]]
             raw_arguments = event.get("arguments") or {}
             if isinstance(raw_arguments, str):
                 raw_arguments = json.loads(raw_arguments)
             arguments = selected.input_model.model_validate(raw_arguments)
+            if selected.requires_approval or event.get("requires_approval", False):
+                if self.approve_tool is None:
+                    raise PermissionError(f"tool {selected.name!r} requires approval but no approve_tool callback is configured")
+                decision = self.approve_tool({"tool": selected.name, "arguments": arguments.model_dump(), "call_id": event.get("call_id")})
+                if inspect.isawaitable(decision):
+                    decision = await decision
+                if decision is not True:
+                    raise PermissionError(f"tool {selected.name!r} was denied")
+                approved = True
             if selected.subagent is not None:
                 depth = int(event.get("delegation_depth", 0))
                 maximum = int(event.get("max_delegation_depth", self.max_delegation_depth))
@@ -882,15 +994,16 @@ class Agent:
                     "output": {"output": child_output, "trace_id": child.trace_id},
                     "delegated": True, "steps": child.steps,
                     "usage": {"input_tokens": child.usage.get("input_tokens", 0), "output_tokens": child.usage.get("output_tokens", 0)},
+                    **({"approved": True} if approved else {}),
                 }
             elif inspect.iscoroutinefunction(selected.execute):
                 value = await selected.execute(**arguments.model_dump())
-                response = {"type": "tool.result", "call_id": event["call_id"], "output": value}
+                response = {"type": "tool.result", "call_id": event["call_id"], "output": value, **({"approved": True} if approved else {})}
             else:
                 value = await asyncio.to_thread(selected.execute, **arguments.model_dump())
-                response = {"type": "tool.result", "call_id": event["call_id"], "output": value}
+                response = {"type": "tool.result", "call_id": event["call_id"], "output": value, **({"approved": True} if approved else {})}
         except Exception as error:
-            response = {"type": "tool.result", "call_id": event["call_id"], "error": str(error)}
+            response = {"type": "tool.result", "call_id": event["call_id"], "error": str(error), **({"approved": True} if approved else {})}
             if "selected" in locals() and selected.subagent is not None:
                 response.update({
                     "delegated": True,
@@ -1066,7 +1179,8 @@ class FileVectorStore:
             self._write_index(self._dimension, updated)
             self._records = updated
 
-    def search(self, vector: list[float], top_k: int = 5) -> list[dict[str, Any]]:
+    def search(self, vector: list[float], top_k: int = 5,
+               metadata_filter: dict[str, str | int | float | bool | None] | None = None) -> list[dict[str, Any]]:
         if not 1 <= top_k <= 100:
             raise ValueError("top_k must be between 1 and 100")
         query_norm = self._norm(vector)
@@ -1075,6 +1189,9 @@ class FileVectorStore:
                 raise ValueError(f"query vector dimension {len(vector)} does not match index dimension {self._dimension}")
             matches = []
             for record in self._records.values():
+                metadata = record.get("metadata") or {}
+                if metadata_filter and any(metadata.get(key, object()) != value for key, value in metadata_filter.items()):
+                    continue
                 candidate = record["vector"]
                 score = sum(float(a) * float(b) for a, b in zip(vector, candidate)) / (query_norm * self._norm(candidate))
                 matches.append({
@@ -1134,19 +1251,20 @@ def vector_retriever_tool(
     name: str = "search_knowledge",
     description: str = "Search the local vector store.",
     top_k: int = 5,
+    metadata_filter: dict[str, str | int | float | bool | None] | None = None,
 ) -> Tool:
     """Connect a caller-provided embedding function to the local vector store."""
     async def search(query: str, limit: int) -> list[dict[str, Any]]:
         vector = embed(query)
         if inspect.isawaitable(vector):
             vector = await vector
-        return store.search(vector, limit)
+        return store.search(vector, limit, metadata_filter)
 
     return retriever_tool(search, name=name, description=description, top_k=top_k)
 
 
 __all__ = [
-    "Agent", "AgentRunError", "FileMemoryStore", "FileVectorStore", "Provider", "RunResult", "Skill", "Thread", "Tool",
+    "Agent", "AgentRunError", "FileMemoryStore", "FileVectorStore", "InMemoryProjectConversation", "Provider", "ProviderFallback", "RunResult", "Skill", "Thread", "Tool",
     "WorkflowDefinition", "WorkflowWorker", "WorkflowCancellation",
-    "get_mcp_prompt", "load_skills", "read_mcp_resource", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp", "vector_retriever_tool", "wasm_tool",
+    "get_mcp_prompt", "load_skills", "project_conversation_tools", "read_mcp_resource", "require_approval", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp", "vector_retriever_tool", "wasm_tool",
 ]

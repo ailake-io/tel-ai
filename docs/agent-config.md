@@ -26,6 +26,7 @@ Os arquivos [`assistant.yaml`](../examples/agents/assistant.yaml) e [`assistant.
 | `provider.type` | sim | `openai-compatible`, `openrouter`, `anthropic`, `cohere`, `mistral`, `xai`, `deepseek`, `gemini`, `bedrock`, `vertex` ou `azure-openai`. |
 | `provider.base_url` | depende | Endpoint compatível, ou endpoint customizado suportado pelo adapter. |
 | `provider.api_key_env` | depende | Nome da variável de ambiente que contém a credencial. A chave não é gravada no arquivo. |
+| `provider.fallbacks` | não | Lista ordenada de providers de fallback; cada item pode definir um `model` específico. |
 | `provider.capabilities` | não | Capacidades do endpoint OpenAI-compatible: `streaming`, `tool_calling`, `structured_output` e `vision`. |
 | `provider.region`, `project`, `location`, `api_version` | depende | Parâmetros dos adapters Bedrock, Vertex e Azure OpenAI. |
 | `max_steps` | não | Limite de passos; padrão `5`. |
@@ -38,6 +39,20 @@ Os arquivos [`assistant.yaml`](../examples/agents/assistant.yaml) e [`assistant.
 | `output_schema` | não | JSON Schema para saída estruturada. |
 
 Credenciais ficam no ambiente do processo. Por exemplo, um arquivo com `provider.api_key_env: OPENROUTER_API_KEY` requer que `OPENROUTER_API_KEY` esteja exportada antes de iniciar `tel`.
+
+Exemplo de fallback YAML:
+
+```yaml
+provider:
+  type: openrouter
+  api_key_env: OPENROUTER_API_KEY
+  fallbacks:
+    - type: anthropic
+      model: claude-model-id
+      api_key_env: ANTHROPIC_API_KEY
+```
+
+O campo `model` da entrada é específico do provider de fallback; quando omitido, o Engine reutiliza o modelo principal. Em streaming, o Engine muda de provider apenas antes do primeiro fragmento.
 
 ## Tools e SDKs
 

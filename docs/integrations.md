@@ -78,6 +78,8 @@ Uma conversa persistente usa `agent.thread(id)` nos SDKs e `RunInThread` em Go. 
 
 `subagent_tool`/`subagentTool` e `tel.SubagentTool` expõem outro agente como tool. A profundidade é obrigatória e os SDKs encaminham ao filho o orçamento de passos e tokens restante. A memória da conversa persiste turnos concluídos; checkpoints permitem retomar execuções interrompidas mantendo a conversa e os resultados de tools já concluídas.
 
+Use `InMemoryProjectConversation` e `project_conversation_tools`/`projectConversationTools` para compartilhar mensagens broadcast ou diretas entre agentes do mesmo processo. Para ações sensíveis, `require_approval`/`requireApproval` e os callbacks `approve_tool`/`approveTool` fazem a aplicação decidir antes de executar a tool. Fallback de provider pode ser configurado com `Provider.with_fallbacks`/`Provider.withFallbacks`, com um alias de modelo por endpoint de fallback. Detalhes e limites estão no [guia de colaboração](agent-collaboration.md).
+
 ## Retomada de execução
 
 Python e TypeScript expõem `agent.resume(run_id)` e `thread.resume(run_id, input)`. Ao capturar um `AgentRunError`, use seu `run_id`; uma thread atualiza a memória somente depois de a retomada terminar:
@@ -199,7 +201,7 @@ Em Go, use `providers.NewOpenRouter(providers.CompatibleConfig{APIKey: key})`; o
 
 ## RAG e vector stores
 
-Python, TypeScript e Go incluem um `FileVectorStore` próprio com persistência JSON e busca exata por cosseno. A aplicação fornece embeddings; não há modelo de embedding embutido. Os SDKs expõem `vector_retriever_tool`/`vectorRetrieverTool`; Go combina `VectorStoreRetriever` com `tel.RetrieverTool`. O formato de arquivo é compartilhado entre as linguagens e o índice deve ser acessado por apenas um processo escritor por vez. O [guia do vector store](vector-store.md) explica limites e mostra exemplos.
+Python, TypeScript e Go incluem um `FileVectorStore` próprio com persistência JSON e busca exata por cosseno, com filtros de igualdade em metadata. A aplicação fornece embeddings; não há modelo de embedding embutido. Os SDKs expõem `vector_retriever_tool`/`vectorRetrieverTool`; Go combina `VectorStoreRetriever` com `tel.RetrieverTool`. O formato de arquivo é compartilhado entre as linguagens e o índice deve ser acessado por apenas um processo escritor por vez. O [guia do vector store](vector-store.md) explica limites e mostra exemplos.
 
 Para ferramentas que precisem de escrita concorrente, escala horizontal ou filtragem avançada, continue usando Qdrant, pgvector, Chroma, Weaviate ou outro serviço via `retriever_tool`.
 

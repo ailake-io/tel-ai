@@ -25,6 +25,8 @@ search = vector_retriever_tool(store, embed, top_k=3)
 
 `search` pode ser passado à lista `tools` de um `Agent`. `embed` também pode ser `async`.
 
+Para limitar a busca por metadata, passe `metadata_filter={"source": "policy"}` a `store.search(...)` ou use `metadata_filter` ao criar `vector_retriever_tool`.
+
 ## TypeScript
 
 ```typescript
@@ -38,6 +40,7 @@ store.upsert([
 
 const embed = (text: string) => text.toLowerCase().includes('shipping') ? [0.9, 0.1] : [0.1, 0.9];
 const search = vectorRetrieverTool(store, embed, { topK: 3 });
+const policySearch = vectorRetrieverTool(store, embed, { topK: 3, metadataFilter: { source: 'policy' } });
 ```
 
 ## Go
@@ -51,12 +54,13 @@ err = store.Upsert(ctx, []tel.VectorRecord{
 })
 if err != nil { return err }
 matches, err := store.SearchVector(ctx, []float64{0.9, 0.1}, 3)
+filtered, err := store.SearchVectorFiltered(ctx, []float64{0.9, 0.1}, 3, tel.VectorMetadataFilter{"source": "policy"})
 ```
 
 Para usá-lo como tool RAG, implemente `tel.Embedder` e passe `tel.VectorStoreRetriever{Store: store, Embedder: embedder}` a `tel.RetrieverTool`.
 
 ## Limites do índice local
 
-Cada índice aceita vetores de uma dimensão fixa. O armazenamento é local, single-process e regrava o arquivo inteiro ao inserir ou remover registros; a busca percorre todos os vetores. Use uma instância escritora por arquivo. `top_k` fica entre 1 e 100. Use um serviço externo quando precisar de escrita concorrente, shard, filtros complexos ou índices grandes.
+Cada índice aceita vetores de uma dimensão fixa. O armazenamento é local, single-process e regrava o arquivo inteiro ao inserir ou remover registros; a busca percorre todos os vetores. Use uma instância escritora por arquivo. `top_k` fica entre 1 e 100. Filtros são igualdade exata nos campos de metadata e usam AND. Use um serviço externo quando precisar de escrita concorrente, shard, filtros complexos ou índices grandes.
 
 Em sistemas POSIX, arquivos novos usam permissão `0600` e diretórios novos usam `0700`; no Windows, as permissões seguem as ACLs do diretório. O arquivo contém texto, metadata e vetores e deve ser tratado como dado da aplicação.

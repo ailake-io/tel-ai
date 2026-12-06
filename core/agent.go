@@ -28,12 +28,17 @@ type Tool struct {
 	SandboxConfig        WASMSandboxConfig
 	Delegates            bool
 	SerializedDelegation bool
+	RequiresApproval     bool
 }
+
+type ToolApprovalFunc func(context.Context, Tool, json.RawMessage) (bool, error)
 
 type AgentConfig struct {
 	Name               string
 	Model              string
 	Provider           providers.Provider
+	FallbackProviders  []providers.Provider
+	Fallbacks          []providers.FallbackConfig
 	RetryPolicy        providers.RetryPolicy
 	Instructions       string
 	Tools              []Tool
@@ -50,6 +55,7 @@ type AgentConfig struct {
 	CheckpointStore    CheckpointStore
 	Memory             ConversationStore
 	MemoryMaxMessages  uint32
+	ApproveTool        ToolApprovalFunc
 }
 
 type Agent struct {
@@ -82,6 +88,17 @@ type Event struct {
 func NewAgent(config AgentConfig) (*Agent, error) {
 	if config.Provider == nil || config.Model == "" || config.MaxSteps == 0 || config.MaxOutputTokens == 0 || config.Timeout <= 0 {
 		return nil, fmt.Errorf("%w: provider, model, max steps, output-token limit, and timeout are required", ErrInvalidAgent)
+	}
+	if len(config.FallbackProviders) > 0 || len(config.Fallbacks) > 0 {
+		fallbacks := append([]providers.FallbackConfig(nil), config.Fallbacks...)
+		for _, provider := range config.FallbackProviders {
+			fallbacks = append(fallbacks, providers.FallbackConfig{Provider: provider})
+		}
+		provider, err := providers.WithFallbackModels(config.Provider, fallbacks...)
+		if err != nil {
+			return nil, fmt.Errorf("configure provider fallback: %w", err)
+		}
+		config.Provider = provider
 	}
 	if config.RetryPolicy.MaxAttempts > 1 {
 		provider, err := providers.WithRetry(config.Provider, config.RetryPolicy)
@@ -590,6 +607,23 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 			}
 			defer func() { <-semaphore }()
 			tool := a.tools[invocation.Name]
+			var output json.RawMessage
+			if tool.RequiresApproval {
+				if a.config.ApproveTool == nil {
+					output, _ = json.Marshal(map[string]string{"error": "approval handler is not configured"})
+				} else {
+					approved, approvalErr := a.config.ApproveTool(ctx, tool, append(json.RawMessage(nil), invocation.Arguments...))
+					switch {
+					case ctx.Err() != nil:
+						results[index].err = ctx.Err()
+						return
+					case approvalErr != nil:
+						output, _ = json.Marshal(map[string]string{"error": "approval failed: " + approvalErr.Error()})
+					case !approved:
+						output, _ = json.Marshal(map[string]string{"error": "approval denied"})
+					}
+				}
+			}
 			toolCtx := ctx
 			var control *runControl
 			if tool.Delegates {
@@ -610,15 +644,18 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 				control.delegateMu.Lock()
 				defer control.delegateMu.Unlock()
 			}
-			output, err := tool.Execute(toolCtx, invocation.Arguments)
-			if err != nil {
-				if ctx.Err() != nil {
-					results[index].err = ctx.Err()
-					return
+			if output == nil {
+				var err error
+				output, err = tool.Execute(toolCtx, invocation.Arguments)
+				if err != nil {
+					if ctx.Err() != nil {
+						results[index].err = ctx.Err()
+						return
+					}
+					output, _ = json.Marshal(map[string]string{"error": err.Error()})
+				} else if !json.Valid(output) {
+					output, _ = json.Marshal(string(output))
 				}
-				output, _ = json.Marshal(map[string]string{"error": err.Error()})
-			} else if !json.Valid(output) {
-				output, _ = json.Marshal(string(output))
 			}
 			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: string(output)}
 			if checkpoint != nil {
@@ -703,12 +740,14 @@ func (a *Agent) fingerprint() string {
 		SandboxHash string            `json:"sandbox_hash,omitempty"`
 		Sandbox     WASMSandboxConfig `json:"sandbox,omitempty"`
 		Delegates   bool              `json:"delegates,omitempty"`
+		Approval    bool              `json:"requires_approval,omitempty"`
 	}
 	tools := make([]fingerprintTool, 0, len(a.config.Tools))
 	for _, tool := range a.config.Tools {
 		tools = append(tools, fingerprintTool{
 			Name: tool.Name, Description: tool.Description,
 			InputSchema: tool.InputSchema, Sandbox: tool.SandboxConfig, Delegates: tool.Delegates,
+			Approval:    tool.RequiresApproval,
 			SandboxHash: wasmModuleFingerprint(tool.SandboxModule),
 		})
 	}
