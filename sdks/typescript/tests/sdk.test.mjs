@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { Agent, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, Provider, WorkflowWorker, getMCPprompt, loadSkills, projectConversationTools, readMCPResource, requireApproval, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
+import { Agent, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, PostgresProjectConversationStore, PostgresVectorStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, projectConversationTools, readMCPResource, requireApproval, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -69,6 +70,64 @@ test('project conversation bounds in-memory message retention', () => {
   room.send('agent', 'two');
   room.send('agent', 'three');
   assert.deepEqual(room.read('agent').map(({ id }) => id), [2, 3]);
+});
+
+test('PostgreSQL conversation and pgvector adapters use a supplied query client', async () => {
+  const queries = [];
+  const db = {
+    async query(text, values = []) {
+      queries.push({ text, values });
+      if (text.includes('INSERT INTO "tel_project_messages"')) return { rows: [{ id: '3', sender: 'planner', recipient: 'reviewer', content: 'check this', created_at: new Date('2026-01-01T00:00:00Z') }] };
+      if (text.startsWith('SELECT id, sender, recipient')) return { rows: [{ id: '3', sender: 'planner', recipient: 'reviewer', content: 'check this', created_at: new Date('2026-01-01T00:00:00Z') }] };
+      if (text.startsWith('SELECT id, text_content')) return { rows: [{ id: 'doc', text: 'note', metadata: { kind: 'note' }, score: 0.99 }] };
+      return { rows: [] };
+    },
+  };
+  const room = new PostgresProjectConversationStore(db);
+  await room.ensureSchema();
+  assert.equal((await room.send('planner', 'check this', 'reviewer')).id, 3);
+  assert.equal((await room.read('reviewer'))[0].content, 'check this');
+
+  const store = new PostgresVectorStore(db, 2);
+  await store.ensureSchema();
+  await store.upsert([{ id: 'doc', text: 'note', vector: [1, 0], metadata: { kind: 'note' } }]);
+  assert.equal((await store.search([1, 0], 5, { kind: 'note' }))[0].id, 'doc');
+  assert.ok(queries.some(({ text }) => text.includes('CREATE EXTENSION IF NOT EXISTS vector')));
+  assert.ok(queries.some(({ text }) => text.includes('<=>') && text.includes('@>')));
+  assert.throws(() => new PostgresVectorStore(db, 2, 'vectors;DROP TABLE users'));
+});
+
+test('PostgreSQL adapters work against a pgvector database', { skip: !process.env.TEL_TEST_DATABASE_URL }, async () => {
+  const { Pool } = await import('pg');
+  const pool = new Pool({ connectionString: process.env.TEL_TEST_DATABASE_URL });
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
+  const messageTable = `ts_messages_${suffix}`;
+  const vectorTable = `ts_vectors_${suffix}`;
+  try {
+    const room = new PostgresProjectConversationStore(pool, messageTable);
+    await room.ensureSchema();
+    await room.send('planner', 'review', 'reviewer');
+    await room.send('planner', 'broadcast');
+    assert.deepEqual((await room.read('reviewer')).map((message) => message.content), ['review', 'broadcast']);
+    assert.deepEqual((await room.read('other')).map((message) => message.content), ['broadcast']);
+    const otherRoom = new PostgresProjectConversationStore(pool, messageTable, 'another-project');
+    assert.deepEqual(await otherRoom.read('reviewer'), []);
+
+    const store = new PostgresVectorStore(pool, 2, vectorTable);
+    await store.ensureSchema();
+    await store.upsert([
+      { id: 'policy', text: 'policy', vector: [1, 0], metadata: { kind: 'policy' } },
+      { id: 'note', text: 'note', vector: [0, 1], metadata: { kind: 'note' } },
+      { id: 'generic', text: 'generic', vector: [0.8, 0.2] },
+    ]);
+    assert.deepEqual((await store.search([1, 0], 5, { kind: 'policy' })).map(({ id }) => id), ['policy']);
+    await store.delete(['policy']);
+    assert.deepEqual((await store.search([1, 0])).map(({ id }) => id), ['generic', 'note']);
+  } finally {
+    await pool.query(`DROP TABLE IF EXISTS "${messageTable}"`);
+    await pool.query(`DROP TABLE IF EXISTS "${vectorTable}"`);
+    await pool.end();
+  }
 });
 
 test('approval callback gates protected TypeScript tools', async () => {

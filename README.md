@@ -18,9 +18,9 @@ Os traces são gravados por padrão em `.tel/runs` (ou no diretório definido po
 
 O runner local `tel eval` executa datasets JSON e compara respostas por igualdade exata, trecho contido, JSON estrutural ou judge. Tools declaradas no dataset usam respostas fixture; nenhuma ação externa é executada por elas. Consulte [a especificação do dataset](docs/evals.md).
 
-Threads com memória local, subagentes com limites, fallback de providers, aprovação de tools, conversa compartilhada entre agentes, sandbox WASM, vector store local, MCP, Agent Skills e RAG estão descritos no [guia de funcionalidades](docs/funcionalidades.md), [integrações](docs/integrations.md) e [guia de colaboração](docs/agent-collaboration.md). Exemplos executáveis para Python, TypeScript, Go, workflows e evals ficam em [`examples/`](examples/README.md). Esses recursos não adicionam dependências obrigatórias ao caminho básico.
+Threads com memória local, subagentes com limites, fallback de providers, aprovação de tools, conversa entre agentes em memória ou PostgreSQL, sandbox WASM, vector stores local e pgvector, MCP, Agent Skills e RAG estão descritos no [guia de funcionalidades](docs/funcionalidades.md), [integrações](docs/integrations.md), [guia de colaboração](docs/agent-collaboration.md) e [guia de vector store](docs/vector-store.md). Exemplos executáveis para Python, TypeScript, Go, workflows e evals ficam em [`examples/`](examples/README.md). Esses recursos não adicionam dependências obrigatórias ao caminho básico.
 
-O guia de funcionalidades apresenta as APIs, pré-requisitos e caminhos de uso de agentes, tools, sandbox WASM, vector store local, providers com fallback, aprovação de tools, conversa entre agentes, streaming, saída estruturada, traces/replay, evals, memória, checkpoints, subagentes, workflows PostgreSQL, MCP, Skills, RAG, retries e OTLP.
+O guia de funcionalidades apresenta as APIs, pré-requisitos e caminhos de uso de agentes, tools, sandbox WASM, vector stores local e pgvector, providers com fallback, aprovação de tools, conversa entre agentes, streaming, saída estruturada, traces/replay, evals, memória, checkpoints, subagentes, workflows PostgreSQL, MCP, Skills, RAG, retries e OTLP.
 
 ## Estrutura
 
@@ -110,7 +110,7 @@ Como referência local, 20.000 iterações no Intel i7-6820HQ produziram 6,19 µ
 
 ## Limites atuais e próximos passos
 
-O Engine Go, os SDKs Python/TypeScript, workflows PostgreSQL, checkpoints, traces locais/OTLP, evals, sandbox WASM, vector store local com filtros, fallback de providers, aprovação de tools e salas de conversa entre agentes estão implementados. A validação local cobre Ollama; adapters com protocolos próprios ainda precisam de validação com contas hospedadas e collector OTLP remoto. Também faltam publicação em registries Python/npm e soak tests prolongados em infraestrutura representativa. Consulte [sandbox WASM](docs/sandbox.md), [vector store local](docs/vector-store.md), [colaboração entre agentes](docs/agent-collaboration.md), [integrações](docs/integrations.md) e [evals](docs/evals.md).
+O Engine Go, os SDKs Python/TypeScript, workflows e salas de conversa PostgreSQL, vector store local e pgvector, checkpoints, traces locais/OTLP, evals, sandbox WASM, fallback de providers, aprovação de tools e filtros de metadata estão implementados. A validação local cobre Ollama; adapters com protocolos próprios ainda precisam de validação com contas hospedadas e collector OTLP remoto. Também faltam publicação em registries Python/npm e soak tests prolongados em infraestrutura representativa. Consulte [sandbox WASM](docs/sandbox.md), [vector stores](docs/vector-store.md), [colaboração entre agentes](docs/agent-collaboration.md), [integrações](docs/integrations.md) e [evals](docs/evals.md).
 
 ## Compatibilidade de modelos
 

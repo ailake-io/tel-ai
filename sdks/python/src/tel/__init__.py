@@ -10,6 +10,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import threading
 import sys
@@ -198,7 +199,7 @@ class InMemoryProjectConversation:
         self._messages: list[dict[str, Any]] = []
 
     def send(self, sender: str, content: str, recipient: str | None = None) -> dict[str, Any]:
-        if not sender or not content or len(content.encode("utf-8")) > 64 * 1024:
+        if not sender.strip() or not content.strip() or len(content.encode("utf-8")) > 64 * 1024:
             raise ValueError("project message requires a sender and content up to 64 KiB")
         with self._lock:
             self._next_id += 1
@@ -222,6 +223,148 @@ class InMemoryProjectConversation:
                     if message["id"] > after_id and (message.get("recipient") in (None, reader) or message["sender"] == reader)][:limit]
 
 
+class _PsycopgPostgresAdapter:
+    def __init__(self, dsn: str, table: str, connection_factory: Any | None = None) -> None:
+        if not dsn.strip():
+            raise ValueError("PostgreSQL DSN is required")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", table):
+            raise ValueError("table must be a simple SQL identifier of at most 63 characters")
+        if connection_factory is None:
+            try:
+                import psycopg
+            except ImportError as exc:
+                raise RuntimeError("Install tel-ai[postgres] to use PostgreSQL adapters") from exc
+            connection_factory = psycopg.connect
+        self._dsn = dsn
+        self._connect = connection_factory
+        self._table = f'"{table}"'
+
+    def _connection(self) -> Any:
+        return self._connect(self._dsn)
+
+
+class PostgresProjectConversationStore(_PsycopgPostgresAdapter):
+    """Persist project-room messages using psycopg 3 and PostgreSQL."""
+
+    def __init__(self, dsn: str, table: str = "tel_project_messages", connection_factory: Any | None = None, room_id: str = "default") -> None:
+        super().__init__(dsn, table, connection_factory)
+        if not room_id.strip():
+            raise ValueError("project room ID is required")
+        self.room_id = room_id
+
+    def ensure_schema(self) -> None:
+        with self._connection() as connection:
+            connection.execute(f"""CREATE TABLE IF NOT EXISTS {self._table} (
+                id bigserial PRIMARY KEY, room_id text NOT NULL DEFAULT 'default', sender text NOT NULL, recipient text,
+                content text NOT NULL CHECK (octet_length(content) <= 65536),
+                created_at timestamptz NOT NULL DEFAULT now())""")
+            connection.execute(f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS room_id text NOT NULL DEFAULT 'default'")
+            table_name = self._table.strip('"')
+            index_name = "tel_msg_" + hashlib.sha256(table_name.encode()).hexdigest()[:10] + "_room_recipient_idx"
+            connection.execute(f'CREATE INDEX IF NOT EXISTS "{index_name}" ON {self._table}(room_id, recipient, id)')
+
+    def send(self, sender: str, content: str, recipient: str | None = None) -> dict[str, Any]:
+        if not sender or not content or len(content.encode("utf-8")) > 64 * 1024:
+            raise ValueError("project message requires a sender and content up to 64 KiB")
+        with self._connection() as connection:
+            row = connection.execute(
+                f"WITH room_lock AS MATERIALIZED (SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))) "
+                f"INSERT INTO {self._table}(room_id, sender, recipient, content) "
+                "SELECT %s, %s, %s, %s FROM room_lock RETURNING id, sender, recipient, content, created_at",
+                (self.room_id, self.room_id, sender, recipient or None, content),
+            ).fetchone()
+        return {"id": row[0], "sender": row[1], "recipient": row[2], "content": row[3], "created_at": row[4].isoformat()}
+
+    def read(self, reader: str, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if not reader:
+            raise ValueError("reader agent ID is required")
+        if after_id < 0 or not 1 <= limit <= 100:
+            raise ValueError("after_id must be non-negative and limit must be between 1 and 100")
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT id, sender, recipient, content, created_at FROM {self._table} "
+                "WHERE room_id = %s AND id > %s AND (recipient IS NULL OR recipient = %s OR sender = %s) "
+                "ORDER BY id LIMIT %s", (self.room_id, after_id, reader, reader, limit),
+            ).fetchall()
+        return [{"id": row[0], "sender": row[1], "recipient": row[2], "content": row[3], "created_at": row[4].isoformat()} for row in rows]
+
+
+class PostgresVectorStore(_PsycopgPostgresAdapter):
+    """Store fixed-dimension embeddings in pgvector using psycopg 3."""
+
+    def __init__(self, dsn: str, dimension: int, table: str = "tel_vectors", connection_factory: Any | None = None) -> None:
+        super().__init__(dsn, table, connection_factory)
+        if not isinstance(dimension, int) or not 1 <= dimension <= 16000:
+            raise ValueError("vector dimension must be between 1 and 16000")
+        self.dimension = dimension
+
+    def ensure_schema(self) -> None:
+        with self._connection() as connection:
+            connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            connection.execute(f"""CREATE TABLE IF NOT EXISTS {self._table} (
+                id text PRIMARY KEY, text_content text NOT NULL,
+                embedding vector({self.dimension}) NOT NULL,
+                metadata jsonb NOT NULL DEFAULT '{{}}'::jsonb)""")
+
+    def upsert(self, records: list[dict[str, Any]]) -> None:
+        seen: set[str] = set()
+        for record in records:
+            self._validate_record(record)
+            if record["id"] in seen:
+                raise ValueError(f"duplicate vector record id {record['id']!r} in upsert")
+            seen.add(record["id"])
+        with self._connection() as connection:
+            for record in records:
+                connection.execute(
+                    f"INSERT INTO {self._table}(id, text_content, embedding, metadata) VALUES (%s, %s, %s::vector, %s::jsonb) "
+                    "ON CONFLICT(id) DO UPDATE SET text_content=EXCLUDED.text_content, embedding=EXCLUDED.embedding, metadata=EXCLUDED.metadata",
+                    (record["id"], record["text"], self._vector_literal(record["vector"]), json.dumps(record.get("metadata", {}))),
+                )
+
+    def delete(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        with self._connection() as connection:
+            connection.execute(f"DELETE FROM {self._table} WHERE id = ANY(%s)", (ids,))
+
+    def search(self, vector: list[float], top_k: int = 5, metadata_filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self._validate_vector(vector)
+        if not 1 <= top_k <= 100:
+            raise ValueError("top_k must be between 1 and 100")
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT id, text_content, metadata, 1 - (embedding <=> %s::vector) AS score FROM {self._table} "
+                "WHERE metadata @> %s::jsonb ORDER BY embedding <=> %s::vector LIMIT %s",
+                (self._vector_literal(vector), json.dumps(metadata_filter or {}), self._vector_literal(vector), top_k),
+            ).fetchall()
+        results = []
+        for row in rows:
+            metadata = row[2]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            results.append({"document": {"id": row[0], "text": row[1], "metadata": metadata}, "score": float(row[3])})
+        return results
+
+    def _validate_record(self, record: dict[str, Any]) -> None:
+        if not isinstance(record.get("id"), str) or not record["id"].strip() or not isinstance(record.get("text"), str) or not record["text"].strip():
+            raise ValueError("vector record requires a non-empty id and text")
+        self._validate_vector(record.get("vector"))
+        if not isinstance(record.get("metadata", {}), dict):
+            raise ValueError("vector record metadata must be an object")
+
+    def _validate_vector(self, vector: Any) -> None:
+        if not isinstance(vector, (list, tuple)) or len(vector) != self.dimension:
+            raise ValueError(f"vector dimension must be {self.dimension}")
+        if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in vector):
+            raise ValueError("vector values must be finite numbers")
+        if not any(value != 0 for value in vector):
+            raise ValueError("vector cannot be zero")
+
+    @staticmethod
+    def _vector_literal(vector: list[float]) -> str:
+        return "[" + ",".join(repr(float(value)) for value in vector) + "]"
+
+
 def project_conversation_tools(room: Any, agent_id: str) -> list[Tool]:
     """Create send/read tools for an agent that shares the supplied project room."""
     if not agent_id.strip():
@@ -235,9 +378,13 @@ def project_conversation_tools(room: Any, agent_id: str) -> list[Tool]:
         __config__=ConfigDict(extra="forbid"),
     )
     async def send_message(recipient: str | None = None, content: str = "") -> dict[str, Any]:
+        if isinstance(room, PostgresProjectConversationStore):
+            return await asyncio.to_thread(room.send, agent_id, content, recipient)
         result = room.send(agent_id, content, recipient)
         return await result if inspect.isawaitable(result) else result
     async def read_messages(after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if isinstance(room, PostgresProjectConversationStore):
+            return await asyncio.to_thread(room.read, agent_id, after_id, limit)
         result = room.read(agent_id, after_id, limit)
         return await result if inspect.isawaitable(result) else result
     return [
@@ -1245,26 +1392,28 @@ class FileVectorStore:
 
 
 def vector_retriever_tool(
-    store: FileVectorStore,
+    store: Any,
     embed: Callable[[str], Any],
     *,
     name: str = "search_knowledge",
-    description: str = "Search the local vector store.",
+    description: str = "Search the connected vector store.",
     top_k: int = 5,
     metadata_filter: dict[str, str | int | float | bool | None] | None = None,
 ) -> Tool:
-    """Connect a caller-provided embedding function to the local vector store."""
+    """Connect a caller-provided embedding function to a vector store."""
     async def search(query: str, limit: int) -> list[dict[str, Any]]:
         vector = embed(query)
         if inspect.isawaitable(vector):
             vector = await vector
+        if isinstance(store, PostgresVectorStore):
+            return await asyncio.to_thread(store.search, vector, limit, metadata_filter)
         return store.search(vector, limit, metadata_filter)
 
     return retriever_tool(search, name=name, description=description, top_k=top_k)
 
 
 __all__ = [
-    "Agent", "AgentRunError", "FileMemoryStore", "FileVectorStore", "InMemoryProjectConversation", "Provider", "ProviderFallback", "RunResult", "Skill", "Thread", "Tool",
+    "Agent", "AgentRunError", "FileMemoryStore", "FileVectorStore", "InMemoryProjectConversation", "PostgresProjectConversationStore", "PostgresVectorStore", "Provider", "ProviderFallback", "RunResult", "Skill", "Thread", "Tool",
     "WorkflowDefinition", "WorkflowWorker", "WorkflowCancellation",
     "get_mcp_prompt", "load_skills", "project_conversation_tools", "read_mcp_resource", "require_approval", "retriever_tool", "subagent_tool", "tool", "tools_from_mcp", "vector_retriever_tool", "wasm_tool",
 ]

@@ -109,7 +109,7 @@ Use [`examples/skills/resumo`](../examples/skills/resumo) como modelo. Para ativ
 
 ## RAG e retrievers
 
-`retriever_tool`/`retrieverTool` ou `tel.RetrieverTool` transforma uma função de busca em tool do agente e limita o número de resultados com `top_k`/`topK`. Os SDKs incluem `FileVectorStore` e um adaptador de embedding (`vector_retriever_tool`/`vectorRetrieverTool`); Go oferece `FileVectorStore` e `VectorStoreRetriever`. Veja o [guia do vector store local](vector-store.md) para persistência, busca e integração. Também é possível conectar um serviço externo implementando a interface Retriever. Os documentos recuperados são enviados ao modelo como resultado da tool, então controle relevância, tamanho e dados sensíveis.
+`retriever_tool`/`retrieverTool` ou `tel.RetrieverTool` transforma uma função de busca em tool do agente e limita o número de resultados com `top_k`/`topK`. Os SDKs incluem `FileVectorStore` e `PostgresVectorStore` com pgvector, além de adaptadores de embedding (`vector_retriever_tool`/`vectorRetrieverTool`); Go oferece `FileVectorStore`, `PostgresVectorStore` e `VectorStoreRetriever`. Veja o [guia de vector stores](vector-store.md) para persistência, filtros, busca e integração. Também é possível conectar um serviço externo implementando a interface Retriever. Os documentos recuperados são enviados ao modelo como resultado da tool, então controle relevância, tamanho e dados sensíveis.
 
 ## Sandbox para tools
 

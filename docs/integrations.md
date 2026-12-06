@@ -201,9 +201,9 @@ Em Go, use `providers.NewOpenRouter(providers.CompatibleConfig{APIKey: key})`; o
 
 ## RAG e vector stores
 
-Python, TypeScript e Go incluem um `FileVectorStore` próprio com persistência JSON e busca exata por cosseno, com filtros de igualdade em metadata. A aplicação fornece embeddings; não há modelo de embedding embutido. Os SDKs expõem `vector_retriever_tool`/`vectorRetrieverTool`; Go combina `VectorStoreRetriever` com `tel.RetrieverTool`. O formato de arquivo é compartilhado entre as linguagens e o índice deve ser acessado por apenas um processo escritor por vez. O [guia do vector store](vector-store.md) explica limites e mostra exemplos.
+Python, TypeScript e Go incluem `FileVectorStore` com persistência JSON e `PostgresVectorStore` com pgvector. Ambos fazem busca por cosseno e aceitam filtros de metadata; a aplicação fornece embeddings. Os SDKs expõem `vector_retriever_tool`/`vectorRetrieverTool`; Go combina `VectorStoreRetriever` com `tel.RetrieverTool`. O formato JSON é compartilhado entre linguagens e deve ser acessado por apenas um processo escritor por vez. O [guia do vector store](vector-store.md) explica limites e mostra exemplos.
 
-Para ferramentas que precisem de escrita concorrente, escala horizontal ou filtragem avançada, continue usando Qdrant, pgvector, Chroma, Weaviate ou outro serviço via `retriever_tool`.
+Para índices grandes, o `PostgresVectorStore` usa o operador pgvector e você pode adicionar índices aproximados HNSW conforme a dimensão e os requisitos de latência/recall. Também é possível conectar Qdrant, Chroma, Weaviate ou outro serviço via `retriever_tool`.
 
 ## Sandbox de tools
 

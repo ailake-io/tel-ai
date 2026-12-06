@@ -11,6 +11,9 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.0"]
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/tel"]
 artifacts = ["src/tel/bin/*"]

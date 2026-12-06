@@ -76,7 +76,9 @@ reviewer = Agent(
 
 TypeScript usa `new InMemoryProjectConversation()` e passa `projectConversationTools(room, 'planner')` ou o ID de cada agente. Go oferece `NewInMemoryProjectConversation()` e `ProjectConversationTools(room, agentID)`.
 
-A sala embutida é compartilhada pelos agentes no mesmo processo. O contrato `ProjectConversationStore` (Go) e as interfaces de store nos SDKs permitem conectar uma implementação persistente ou compartilhada entre processos, como uma tabela PostgreSQL. A aplicação controla quando executar cada agente e pode chamar vários em paralelo.
+Para persistir entre reinicializações e compartilhar agentes em processos diferentes, use `PostgresProjectConversationStore`. Passe o mesmo ID de sala/projeto a todos os agentes para compartilhar mensagens e IDs diferentes para isolar projetos no mesmo banco. Em Go, use `NewPostgresProjectConversationStore(db, "project-alpha")`; em Python, instale `tel-ai[postgres]` e use `PostgresProjectConversationStore(dsn, room_id="project-alpha")`; em TypeScript, passe um `Pool` ou `Client` de `pg` para `new PostgresProjectConversationStore(pool, 'tel_project_messages', 'project-alpha')`. Chame `ensure_schema`/`EnsureSchema` na implantação antes de iniciar os agentes. O adapter Go usa a tabela `tel_project_messages`; Python e TypeScript aceitam um nome de tabela simples opcional. Para conversas e vetores em schemas PostgreSQL específicos, configure o `search_path` da conexão.
+
+Os adapters PostgreSQL usam IDs crescentes como cursor. A leitura traz mensagens novas após `after_id`/`afterId`, broadcasts e mensagens enviadas ou endereçadas ao agente. Eles não iniciam agentes automaticamente: a aplicação controla quando executar cada agente e pode chamar vários em paralelo.
 
 ## Filtros do vector store
 

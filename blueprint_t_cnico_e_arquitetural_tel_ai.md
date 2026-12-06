@@ -36,11 +36,11 @@ Python e TypeScript executam funções de tool e handlers de workflow no process
 - Loops de agente com tools tipadas, execução paralela controlada, limites de passos/tokens/tempo, streaming, saída estruturada e retries transitórios.
 - Adaptadores OpenAI Chat Completions, OpenAI-compatible/OpenRouter, Anthropic Messages, Gemini Interactions, Bedrock Converse, Vertex GenerateContent, Azure OpenAI v1, Cohere Chat v2, Mistral, xAI e DeepSeek. Capacidades variam por modelo, endpoint e região.
 - Threads com memória local, checkpoints locais e PostgreSQL, subagentes com limites e workflows duráveis distribuídos em PostgreSQL.
-- Fallback de providers com alias de modelo específico por endpoint; aprovação explícita de tools por callback da aplicação; conversa compartilhada entre agentes via sala local.
+- Fallback de providers com alias de modelo específico por endpoint; aprovação explícita de tools por callback da aplicação; conversa entre agentes em salas locais ou persistidas no PostgreSQL, isoladas por ID de projeto.
 - Workflows com fila compartilhada, leases e execução at-least-once. Uma etapa pode ser repetida após falha; efeitos externos precisam de handlers idempotentes.
 - Traces locais, replay de eventos gravados, exportação OTLP/HTTP e `tel eval` com comparadores e judge opcional. Fixtures de tool em eval não executam ações externas.
 - Tools WebAssembly executadas sem imports de host, além de ferramentas normais registradas no processo da aplicação.
-- Vector store local persistente em arquivo JSON, com busca exata por cosseno, filtros de igualdade em metadata e embeddings fornecidos pela aplicação.
+- Vector stores em arquivo JSON ou PostgreSQL com pgvector, com busca por cosseno, filtros de metadata e embeddings fornecidos pela aplicação.
 - Adapters para sessões MCP já conectadas pelo aplicativo, Agent Skills no formato `SKILL.md` e retrievers para integração RAG.
 
 O CLI é consultado com `tel help`; exemplos prontos e comandos de execução estão em [`examples/`](examples/README.md). Configuração de providers, workflows e OTLP está em [`docs/integrations.md`](docs/integrations.md), e o uso das APIs está em [`docs/funcionalidades.md`](docs/funcionalidades.md).
@@ -51,9 +51,9 @@ O CLI é consultado com `tel help`; exemplos prontos e comandos de execução es
 - O sandbox está disponível para módulos WebAssembly sem WASI/imports; funções nativas Python/TypeScript/Go continuam no processo da aplicação.
 - O vector store local é single-process, carrega o índice em memória e faz busca exata; não substitui um serviço distribuído para índices grandes.
 - Aprovações acontecem dentro da execução ativa via callback; não há fila durável para aprovar uma execução depois que o processo parou.
-- A sala embutida de conversa entre agentes fica em memória e serve agentes no mesmo processo; implemente o store compartilhado para coordenar processos diferentes.
+- A sala em memória de conversa entre agentes serve processos únicos; o adapter PostgreSQL permite persistência e coordenação entre processos. A aplicação inicia os agentes e define seus IDs de sala/projeto.
 - MCP adapta tools/resources/prompts de uma sessão criada pelo aplicativo; não gerencia transporte, autorização nem credenciais.
-- A aplicação fornece embeddings e escolhe entre o vector store local e serviços externos.
+- A aplicação fornece embeddings e escolhe entre o vector store local, pgvector ou serviços externos. O adapter pgvector não cria índice aproximado por padrão.
 - Compatibilidade por protocolo não garante que todo recurso funcione em todos os modelos, endpoints ou regiões.
 
 ## Distribuição e validação

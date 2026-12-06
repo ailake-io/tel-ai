@@ -3,13 +3,82 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
+from datetime import datetime, timezone
 from unittest.mock import patch
 from pathlib import Path
 
-from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, Provider, ProviderFallback, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, project_conversation_tools, read_mcp_resource, require_approval, retriever_tool, subagent_tool, tool, tools_from_mcp, vector_retriever_tool, wasm_tool
+from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, PostgresProjectConversationStore, PostgresVectorStore, Provider, ProviderFallback, RunResult, WorkflowDefinition, WorkflowWorker, get_mcp_prompt, load_skills, project_conversation_tools, read_mcp_resource, require_approval, retriever_tool, subagent_tool, tool, tools_from_mcp, vector_retriever_tool, wasm_tool
 
 
 class SDKTests(unittest.TestCase):
+    def test_postgres_adapters_use_injected_psycopg_connection_factory(self):
+        class Connection:
+            statements = []
+            last_query = ""
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def execute(self, query, params=None):
+                self.statements.append((query, params))
+                Connection.last_query = query
+                class Cursor:
+                    def fetchone(self):
+                        return (1, "planner", "reviewer", "review this", datetime.now(timezone.utc))
+                    def fetchall(self):
+                        if "FROM \"tel_project_messages\"" in Connection.last_query:
+                            return [(1, "planner", "reviewer", "review this", datetime.now(timezone.utc))]
+                        return [("doc", "text", {"kind": "note"}, 0.99)]
+                return Cursor()
+
+        factory = lambda _dsn: Connection()
+        room = PostgresProjectConversationStore("postgres://test", connection_factory=factory)
+        room.ensure_schema()
+        self.assertEqual(room.send("planner", "review this", "reviewer")["id"], 1)
+        self.assertEqual(room.read("reviewer")[0]["content"], "review this")
+
+        vectors = PostgresVectorStore("postgres://test", 2, connection_factory=factory)
+        vectors.ensure_schema()
+        vectors.upsert([{"id": "doc", "text": "text", "vector": [1, 0], "metadata": {"kind": "note"}}])
+        result = vectors.search([1, 0], metadata_filter={"kind": "note"})
+        self.assertEqual(result[0]["document"]["id"], "doc")
+        self.assertTrue(any("CREATE EXTENSION IF NOT EXISTS vector" in query for query, _ in Connection.statements))
+        self.assertTrue(any("<=>" in query and "@>" in query for query, _ in Connection.statements))
+
+    @unittest.skipUnless(os.environ.get("TEL_TEST_DATABASE_URL"), "TEL_TEST_DATABASE_URL is not set")
+    def test_postgres_adapters_against_pgvector_database(self):
+        import psycopg
+        dsn = os.environ["TEL_TEST_DATABASE_URL"]
+        suffix = uuid.uuid4().hex[:12]
+        message_table = f"py_messages_{suffix}"
+        vector_table = f"py_vectors_{suffix}"
+        room = PostgresProjectConversationStore(dsn, message_table)
+        store = PostgresVectorStore(dsn, 2, vector_table)
+        try:
+            room.ensure_schema()
+            room.send("planner", "review", "reviewer")
+            room.send("planner", "broadcast")
+            self.assertEqual([item["content"] for item in room.read("reviewer")], ["review", "broadcast"])
+            self.assertEqual([item["content"] for item in room.read("other")], ["broadcast"])
+            separate_room = PostgresProjectConversationStore(dsn, message_table, room_id="another-project")
+            self.assertEqual(separate_room.read("reviewer"), [])
+
+            store.ensure_schema()
+            store.upsert([
+                {"id": "policy", "text": "policy", "vector": [1, 0], "metadata": {"kind": "policy"}},
+                {"id": "note", "text": "note", "vector": [0, 1], "metadata": {"kind": "note"}},
+                {"id": "generic", "text": "generic", "vector": [0.8, 0.2]},
+            ])
+            hits = store.search([1, 0], metadata_filter={"kind": "policy"})
+            self.assertEqual([hit["document"]["id"] for hit in hits], ["policy"])
+            store.delete(["policy"])
+            self.assertEqual([hit["document"]["id"] for hit in store.search([1, 0])], ["generic", "note"])
+        finally:
+            with psycopg.connect(dsn) as connection:
+                connection.execute(f'DROP TABLE IF EXISTS "{message_table}"')
+                connection.execute(f'DROP TABLE IF EXISTS "{vector_table}"')
+
     def test_tool_decorator_builds_strict_pydantic_schema(self):
         @tool
         def lookup(user_id: int, include_history: bool = False):
