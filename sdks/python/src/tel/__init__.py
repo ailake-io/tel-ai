@@ -1116,11 +1116,12 @@ class FileVectorStore:
         descriptor, temporary_name = tempfile.mkstemp(prefix=".tel-vectors-", suffix=".tmp", dir=self.path.parent)
         temporary = Path(temporary_name)
         try:
-            os.fchmod(descriptor, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as output:
                 output.write(encoded)
                 output.flush()
                 os.fsync(output.fileno())
+            if os.name != "nt":
+                os.chmod(temporary, 0o600)
             os.replace(temporary, self.path)
         finally:
             temporary.unlink(missing_ok=True)

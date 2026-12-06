@@ -59,4 +59,4 @@ Para usá-lo como tool RAG, implemente `tel.Embedder` e passe `tel.VectorStoreRe
 
 Cada índice aceita vetores de uma dimensão fixa. O armazenamento é local, single-process e regrava o arquivo inteiro ao inserir ou remover registros; a busca percorre todos os vetores. Use uma instância escritora por arquivo. `top_k` fica entre 1 e 100. Use um serviço externo quando precisar de escrita concorrente, shard, filtros complexos ou índices grandes.
 
-Arquivos novos usam permissão `0600`; diretórios novos usam `0700`. O arquivo contém texto, metadata e vetores e deve ser tratado como dado da aplicação.
+Em sistemas POSIX, arquivos novos usam permissão `0600` e diretórios novos usam `0700`; no Windows, as permissões seguem as ACLs do diretório. O arquivo contém texto, metadata e vetores e deve ser tratado como dado da aplicação.

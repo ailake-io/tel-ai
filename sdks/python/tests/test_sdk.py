@@ -410,7 +410,8 @@ class SDKTests(unittest.TestCase):
             results = FileVectorStore(path).search([1, 0], 1)
             self.assertEqual(results[0]["id"], "guide")
             self.assertEqual(results[0]["metadata"], {"kind": "guide"})
-            self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
             store.delete(["guide"])
             self.assertEqual(FileVectorStore(path).search([1, 0], 1)[0]["id"], "other")
             with self.assertRaises(ValueError):
