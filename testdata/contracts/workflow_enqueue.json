@@ -1,0 +1,7 @@
+{
+  "action": "enqueue",
+  "name": "invoice",
+  "version": "v1",
+  "input": { "invoice_id": "inv-42", "amount": 125.5 },
+  "idempotency_key": "invoice:inv-42"
+}

@@ -17,6 +17,18 @@ type fakeWorkflowStore struct {
 	commitErr error
 }
 
+type fakeWorkflowApprovalStore struct {
+	*fakeWorkflowStore
+	awaited bool
+}
+
+func (s *fakeWorkflowApprovalStore) AwaitApproval(context.Context, string, string) error {
+	s.awaited = true
+	return nil
+}
+func (s *fakeWorkflowApprovalStore) Approve(context.Context, string) error        { return nil }
+func (s *fakeWorkflowApprovalStore) Reject(context.Context, string, string) error { return nil }
+
 func (s *fakeWorkflowStore) Enqueue(context.Context, string, string, json.RawMessage) (string, error) {
 	return "run", nil
 }
@@ -67,5 +79,20 @@ func TestWorkflowWorkerStopsAfterAttemptLimit(t *testing.T) {
 	}
 	if store.commits != 1 {
 		t.Fatalf("commits=%d", store.commits)
+	}
+}
+
+func TestWorkflowWorkerPausesAtDurableApprovalStep(t *testing.T) {
+	store := &fakeWorkflowApprovalStore{fakeWorkflowStore: &fakeWorkflowStore{run: WorkflowRun{ID: "r1", Name: "task", Version: "v1", Status: "running", Input: json.RawMessage(`{}`), Step: 0, LeaseToken: "lease", ApprovedStep: -1}}}
+	called := false
+	worker := WorkflowWorker{Store: store, Definitions: map[string]WorkflowDefinition{"task": {Name: "task", Version: "v1", ApprovalSteps: []int{0}, Steps: []WorkflowStep{func(context.Context, json.RawMessage, json.RawMessage) (json.RawMessage, error) {
+		called = true
+		return json.RawMessage(`null`), nil
+	}}}}}
+	if _, err := worker.RunOne(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !store.awaited || called {
+		t.Fatalf("approval awaited=%t step called=%t", store.awaited, called)
 	}
 }

@@ -133,6 +133,24 @@ func TestHasConfigFlag(t *testing.T) {
 	}
 }
 
+func TestWorkflowEnqueueSharedContractVector(t *testing.T) {
+	data, err := os.ReadFile("../../../testdata/contracts/workflow_enqueue.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command workflowCommand
+	if err := json.Unmarshal(data, &command); err != nil {
+		t.Fatal(err)
+	}
+	if command.Action != "enqueue" || command.Name != "invoice" || command.Version != "v1" || command.IdempotencyKey != "invoice:inv-42" {
+		t.Fatalf("contract command = %+v", command)
+	}
+	var input map[string]any
+	if err := json.Unmarshal(command.Input, &input); err != nil || input["invoice_id"] != "inv-42" {
+		t.Fatalf("contract input = %s (%v)", command.Input, err)
+	}
+}
+
 func TestRunCommandKeepsJSONLinesMode(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

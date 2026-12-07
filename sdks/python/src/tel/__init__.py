@@ -477,6 +477,7 @@ class WorkflowDefinition:
     name: str
     version: str
     steps: list[Callable[..., Any]]
+    approval_steps: tuple[int, ...] = ()
 
 
 class WorkflowCancellation:
@@ -504,12 +505,15 @@ class WorkflowWorker:
         self.definitions = {(item.name, item.version): item for item in definitions}
         if len(self.definitions) != len(definitions):
             raise ValueError("workflow name/version pairs must be unique")
+        for item in definitions:
+            if any(type(step) is not int or step < 0 or step >= len(item.steps) for step in item.approval_steps):
+                raise ValueError(f"approval_steps for {item.name}@{item.version} must reference valid zero-based step indexes")
         self.lease_seconds = lease_seconds
         self.retry_delay_seconds = retry_delay_seconds
         self.max_attempts = max_attempts
 
-    async def enqueue(self, name: str, version: str, input: Any) -> str:
-        result = await self._command({"action": "enqueue", "name": name, "version": version, "input": input})
+    async def enqueue(self, name: str, version: str, input: Any, *, idempotency_key: str | None = None) -> str:
+        result = await self._command({"action": "enqueue", "name": name, "version": version, "input": input, "idempotency_key": idempotency_key})
         return result["id"]
 
     async def get(self, workflow_id: str) -> dict[str, Any]:
@@ -521,6 +525,12 @@ class WorkflowWorker:
     async def retry(self, workflow_id: str) -> None:
         await self._command({"action": "retry", "id": workflow_id})
 
+    async def approve(self, workflow_id: str) -> None:
+        await self._command({"action": "approve", "id": workflow_id})
+
+    async def reject(self, workflow_id: str, reason: str | None = None) -> None:
+        await self._command({"action": "reject", "id": workflow_id, "reason": reason})
+
     async def run_once(self) -> bool:
         claim = await self._command({"action": "claim", "lease_millis": int(self.lease_seconds * 1000)})
         if not claim.get("claimed"):
@@ -529,6 +539,9 @@ class WorkflowWorker:
         definition = self.definitions.get((run["name"], run["version"]))
         if definition is None:
             await self._commit(run, failure=f"workflow definition {run['name']}@{run['version']} is unavailable", terminal=True)
+            return True
+        if run["step"] in definition.approval_steps and run.get("approved_step", -1) != run["step"]:
+            await self._command({"action": "await_approval", "id": run["id"], "lease_token": run["lease_token"]})
             return True
         if run["step"] >= len(definition.steps):
             await self._commit(run, done=True)

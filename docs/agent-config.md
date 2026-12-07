@@ -16,6 +16,17 @@ printf '%s\n' 'Resuma este texto.' | go run ./core/cmd/tel run --config examples
 
 Os arquivos [`assistant.yaml`](../examples/agents/assistant.yaml) e [`assistant.json`](../examples/agents/assistant.json) mostram formatos equivalentes. Ambos são validados com o mesmo schema versionado; chaves desconhecidas, documentos YAML múltiplos, versões não suportadas e arquivos maiores que 1 MiB são rejeitados. JSON é aceito pelo parser YAML porque é um subconjunto desse formato.
 
+## Bundles portáteis
+
+Crie um arquivo ZIP `.telpack` com a configuração e arquivos auxiliares escolhidos explicitamente:
+
+```sh
+go run ./core/cmd/tel pack --config examples/agents/assistant.yaml --output assistant.telpack --include examples/skills/resumo
+go run ./core/cmd/tel bundle verify assistant.telpack
+```
+
+O bundle contém um manifesto `tel.bundle.json` com versão, caminhos, tamanhos e SHA-256 de cada arquivo. A verificação detecta conteúdo alterado, caminhos duplicados/inseguros e arquivos acima do limite de 128 MiB. Extraia o ZIP para acessar a definição `agent.yaml` e os arquivos sob `assets/`; para executar, passe o caminho extraído a `tel run --config`. As credenciais continuam vindo do ambiente (`api_key_env`). Implementações de tools e handlers de workflow são código do aplicativo e não são serializadas no bundle; arquivos incluídos ficam disponíveis ao aplicativo, mas o CLI não os carrega como tools automaticamente.
+
 ## Campos
 
 | Campo | Obrigatório | Descrição |

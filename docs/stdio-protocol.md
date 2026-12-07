@@ -79,7 +79,7 @@ Por padrão, o Engine grava checkpoints em `.tel/runs/checkpoints` (ou sob `TEL_
 
 Defina `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` para exportar spans também via OTLP/HTTP. As variáveis `OTEL_EXPORTER_OTLP_ENDPOINT` e `OTEL_EXPORTER_OTLP_HEADERS` também são aceitas. O exporter omite inputs, prompts, outputs e conteúdo de tools.
 
-O subcomando `tel workflow` lê uma linha JSON por stdin e escreve a resposta JSON em stdout. Ações suportadas pelos workers SDK são `enqueue`, `claim`, `heartbeat`, `commit` e `get`; todas requerem `TEL_DATABASE_URL` apontando para PostgreSQL.
+O subcomando `tel workflow` lê uma linha JSON por stdin e escreve a resposta JSON em stdout. Os workers SDK usam `enqueue`, `claim`, `heartbeat`, `commit`, `get`, `cancel`, `retry`, `await_approval`, `approve` e `reject`; todas requerem `TEL_DATABASE_URL` apontando para PostgreSQL. `enqueue` aceita `idempotency_key`; `await_approval` requer `id` e `lease_token`, enquanto `approve`/`reject` requerem `id` (e `reason` opcional para rejeição).
 
 ## MCP, Skills e recuperação
 

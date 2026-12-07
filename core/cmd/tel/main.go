@@ -40,6 +40,20 @@ func main() {
 			fmt.Fprintln(os.Stderr, "tel:", err)
 			os.Exit(1)
 		}
+	case "pack":
+		if err := packAgent(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "tel:", err)
+			os.Exit(1)
+		}
+	case "bundle":
+		if len(os.Args) < 3 || os.Args[2] != "verify" {
+			fmt.Fprintln(os.Stderr, "tel: usage: tel bundle verify <agent.telpack>")
+			os.Exit(2)
+		}
+		if err := verifyBundle(os.Args[3:]); err != nil {
+			fmt.Fprintln(os.Stderr, "tel:", err)
+			os.Exit(1)
+		}
 	case "version", "--version", "-v":
 		fmt.Printf("tel %s\n", version)
 	case "help", "--help", "-h":
@@ -90,5 +104,7 @@ func usage() {
 	fmt.Println("  replay    Reproduz eventos gravados sem chamar o provider: tel replay <run_id>")
 	fmt.Println("  eval      Executa casos locais e compara saídas: tel eval <dataset.json>")
 	fmt.Println("  workflow  Opera a fila PostgreSQL via JSON stdin: tel workflow")
+	fmt.Println("  pack      Empacota uma definição portátil: tel pack --config agent.yaml --output agent.telpack")
+	fmt.Println("  bundle    Verifica a integridade: tel bundle verify agent.telpack")
 	fmt.Println("  help      Exibe esta ajuda")
 }

@@ -115,7 +115,7 @@ Em Go, configure `AgentConfig.CheckpointStore` (por exemplo, `NewFileCheckpointS
 ```go
 store, _ := tel.NewPostgresStore(db)
 _ = store.EnsureSchema(ctx)
-id, _ := store.Enqueue(ctx, "invoice", "v1", json.RawMessage(`{"invoice_id":"123"}`))
+id, _ := store.EnqueueWithKey(ctx, "invoice", "v1", json.RawMessage(`{"invoice_id":"123"}`), "invoice:123")
 worker := tel.WorkflowWorker{
     Store: store,
     Lease: 30 * time.Second,
@@ -150,9 +150,42 @@ await worker.runForever({ signal: abortController.signal });
 
 Cada etapa recebe o input original e a saída da etapa anterior. `worker.get(id)` consulta o estado. SDKs usam o comando `tel workflow` em cada operação; `TEL_BIN` pode apontar para um Engine específico. O polling para quando o sinal passado a `run_forever`/`runForever` é cancelado.
 
+Para que uma repetição de requisição não crie outro run, envie uma chave idempotente estável por operação. A mesma chave com mesmo nome, versão e input JSON retorna o ID já criado; reutilizá-la com outro pedido gera erro. Chaves têm até 255 bytes. `EnsureSchema` adiciona a coluna e o índice único; runs antigos permanecem sem chave.
+
+```python
+workflow_id = await worker.enqueue("invoice", "v1", {"invoice_id": "123"}, idempotency_key="invoice:123")
+```
+
+```typescript
+const workflowId = await worker.enqueue('invoice', 'v1', { invoice_id: '123' }, { idempotencyKey: 'invoice:123' });
+```
+
+Isso deduplica a criação de runs. A execução de etapas continua at-least-once; proteja efeitos externos do handler com idempotência no sistema chamado.
+
 `worker.cancel(id, reason)` invalida a lease em execução e marca o run como `cancelled`; uma etapa que ignore o cancelamento não poderá gravar sua saída. `worker.retry(id)` reabre somente runs `failed`, preservando as etapas concluídas e repondo a etapa que falhou. A retomada de processo após crash ocorre quando a lease expira e outro worker a reivindica.
 
 Go steps recebem `context.Context`; steps TypeScript recebem um `AbortSignal` opcional como terceiro argumento; steps Python recebem um `WorkflowCancellation` opcional como terceiro argumento, com `cancelled`, `cancel()` e `await wait()`. O worker sinaliza esses tokens quando perde a lease. Handlers de dois argumentos continuam válidos. Uma função que não coopera com o token pode continuar executando efeitos, mas não consegue concluir o commit depois da perda da lease.
+
+### Aprovação durável por etapa
+
+Marque índices de etapa que exigem decisão humana na definição do workflow. O worker pausa antes de chamar a etapa, limpa a lease e persiste `waiting_approval`, então pode ser parado sem perder a pendência. Consulte `get(id)` e chame `approve(id)` para enfileirar a retomada ou `reject(id, reason)` para encerrar o run como `failed`. `retry(id)` reabre um run rejeitado e solicitará a aprovação novamente. Os índices são baseados em zero.
+
+```python
+definition = WorkflowDefinition("invoice", "v1", [validate_invoice, charge_invoice], approval_steps=(1,))
+worker = WorkflowWorker([definition])
+# Depois de conferir worker.get(workflow_id)["status"] == "waiting_approval":
+await worker.approve(workflow_id)
+```
+
+```typescript
+const worker = new WorkflowWorker([{
+  name: 'invoice', version: 'v1', steps: [validateInvoice, chargeInvoice], approvalSteps: [1],
+}]);
+// Depois de conferir (await worker.get(workflowId)).status === 'waiting_approval':
+await worker.approve(workflowId);
+```
+
+Go configura `WorkflowDefinition.ApprovalSteps` e pode usar `PostgresStore.Approve`/`Reject` diretamente. A etapa protegida só executa depois que a decisão foi persistida. Se a etapa já iniciada perder a lease, a semântica segue at-least-once.
 
 ## OpenTelemetry
 

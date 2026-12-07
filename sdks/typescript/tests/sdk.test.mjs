@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { Agent, FileMemoryStore, FileVectorStore, InMemoryProjectConversation, PostgresProjectConversationStore, PostgresVectorStore, Provider, WorkflowWorker, getMCPprompt, loadSkills, projectConversationTools, readMCPResource, requireApproval, retrieverTool, subagentTool, tool, toolsFromMCP, vectorRetrieverTool, wasmTool } from '../dist/index.js';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -201,6 +201,29 @@ test('workflow worker exposes cancel and retry actions', async () => {
   await worker.cancel('run-1', 'stop');
   await worker.retry('run-2');
   assert.deepEqual(actions, [{ action: 'cancel', id: 'run-1', reason: 'stop' }, { action: 'retry', id: 'run-2' }]);
+});
+
+test('workflow approval gate durably pauses before executing a protected step', async () => {
+  let called = false;
+  const worker = new WorkflowWorker([{ name: 'invoice', version: 'v1', approvalSteps: [0], steps: [() => { called = true; return { charged: true }; }] }]);
+  const actions = [];
+  worker.command = async (payload) => {
+    actions.push(payload);
+    if (payload.action === 'claim') return { claimed: true, run: { id: 'r1', name: 'invoice', version: 'v1', step: 0, attempts: 1, approved_step: -1, input: {}, outputs: [], lease_token: 'l1' } };
+    return { ok: true };
+  };
+  assert.equal(await worker.runOnce(), true);
+  assert.equal(called, false);
+  assert.equal(actions[1].action, 'await_approval');
+});
+
+test('workflow enqueue follows the shared idempotency contract vector', async () => {
+  const vector = JSON.parse(readFileSync(new URL('../../../testdata/contracts/workflow_enqueue.json', import.meta.url), 'utf8'));
+  const worker = new WorkflowWorker([]);
+  let command;
+  worker.command = async (payload) => (command = payload, { id: 'run-1' });
+  assert.equal(await worker.enqueue(vector.name, vector.version, vector.input, { idempotencyKey: vector.idempotency_key }), 'run-1');
+  assert.deepEqual(command, vector);
 });
 
 test('workflow lease loss aborts a cooperative TypeScript step', async () => {

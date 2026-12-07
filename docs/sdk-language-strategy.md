@@ -27,6 +27,8 @@ npm --prefix sdks/typescript run build
 
 Os exemplos executáveis, incluindo setup de Ollama e workflows, estão em [`examples/`](../examples/README.md). Wheels Python e tarballs npm construídos pelo CI incluem os binários para suas plataformas. Esses artefatos são anexados a GitHub Releases; publicação automática em PyPI/npm ainda não está configurada.
 
+O contrato compartilhado de enqueue, incluindo `idempotency_key`, usa o vetor [`testdata/contracts/workflow_enqueue.json`](../testdata/contracts/workflow_enqueue.json), lido pelos testes de Go, Python e TypeScript. A matriz valida o envelope e a opção de API; handlers, tools nativas e comportamento específico de providers continuam dependentes de cada SDK.
+
 ## Contrato de uso
 
 As APIs compartilham estes conceitos:
