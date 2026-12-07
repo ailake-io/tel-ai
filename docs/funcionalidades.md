@@ -121,7 +121,7 @@ Configure `max_retries`/`maxRetries` e backoff inicial/máximo. Go também permi
 
 ## CLI e protocolo
 
-O CLI contém `run`, `trace`, `replay`, `eval`, `workflow` e `version`. SDKs usam `tel run --stdio` em JSON-lines para executar agentes, e `tel workflow` para operações da fila. Para integrar outro cliente, consulte o [contrato JSON-lines](stdio-protocol.md). Para builds locais do binário, consulte o [`README`](../README.md#desenvolvimento-local).
+O CLI contém `run`, `trace`, `replay`, `eval`, `workflow`, `pack`, `bundle verify` e `version`. SDKs usam `tel run --stdio` em JSON-lines para executar agentes, e `tel workflow` para operações da fila. Para integrar outro cliente, consulte o [contrato JSON-lines](stdio-protocol.md). Para builds locais do binário, consulte o [`README`](../README.md#desenvolvimento-local).
 
 ## Benchmarks
 

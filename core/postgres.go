@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -39,8 +40,11 @@ func (s *PostgresStore) EnsureSchema(ctx context.Context) error {
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS tel_checkpoints (run_id text PRIMARY KEY, payload jsonb NOT NULL, updated_at timestamptz NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS tel_checkpoint_claims (run_id text PRIMARY KEY, token text NOT NULL, expires_at timestamptz NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS tel_workflows (id text PRIMARY KEY, name text NOT NULL, version text NOT NULL, input jsonb NOT NULL, outputs jsonb NOT NULL DEFAULT '[]'::jsonb, step integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','succeeded','failed','cancelled')), attempts integer NOT NULL DEFAULT 0, available_at timestamptz NOT NULL DEFAULT now(), lease_token text, lease_until timestamptz, error text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())`,
-		`DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='tel_workflows'::regclass AND conname='tel_workflows_status_check' AND pg_get_constraintdef(oid) NOT LIKE '%cancelled%') THEN ALTER TABLE tel_workflows DROP CONSTRAINT tel_workflows_status_check; END IF; IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='tel_workflows'::regclass AND conname='tel_workflows_status_check') THEN ALTER TABLE tel_workflows ADD CONSTRAINT tel_workflows_status_check CHECK (status IN ('queued','running','succeeded','failed','cancelled')); END IF; END $$`,
+		`CREATE TABLE IF NOT EXISTS tel_workflows (id text PRIMARY KEY, name text NOT NULL, version text NOT NULL, input jsonb NOT NULL, outputs jsonb NOT NULL DEFAULT '[]'::jsonb, step integer NOT NULL DEFAULT 0, status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','waiting_approval','succeeded','failed','cancelled')), attempts integer NOT NULL DEFAULT 0, approved_step integer NOT NULL DEFAULT -1, available_at timestamptz NOT NULL DEFAULT now(), lease_token text, lease_until timestamptz, error text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())`,
+		`ALTER TABLE tel_workflows ADD COLUMN IF NOT EXISTS idempotency_key text`,
+		`ALTER TABLE tel_workflows ADD COLUMN IF NOT EXISTS approved_step integer NOT NULL DEFAULT -1`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS tel_workflows_idempotency_idx ON tel_workflows(idempotency_key) WHERE idempotency_key IS NOT NULL`,
+		`DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='tel_workflows'::regclass AND conname='tel_workflows_status_check' AND (pg_get_constraintdef(oid) NOT LIKE '%cancelled%' OR pg_get_constraintdef(oid) NOT LIKE '%waiting_approval%')) THEN ALTER TABLE tel_workflows DROP CONSTRAINT tel_workflows_status_check; END IF; IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='tel_workflows'::regclass AND conname='tel_workflows_status_check') THEN ALTER TABLE tel_workflows ADD CONSTRAINT tel_workflows_status_check CHECK (status IN ('queued','running','waiting_approval','succeeded','failed','cancelled')); END IF; END $$`,
 		`CREATE INDEX IF NOT EXISTS tel_workflows_claim_idx ON tel_workflows(status, available_at, created_at)`,
 	}
 	for _, q := range statements {
@@ -136,18 +140,20 @@ type WorkflowStep func(context.Context, json.RawMessage, json.RawMessage) (json.
 type WorkflowDefinition struct {
 	Name, Version string
 	Steps         []WorkflowStep
+	ApprovalSteps []int
 }
 type WorkflowRun struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
-	Version    string            `json:"version"`
-	Status     string            `json:"status"`
-	Input      json.RawMessage   `json:"input"`
-	Outputs    []json.RawMessage `json:"outputs"`
-	Step       int               `json:"step"`
-	Attempts   int               `json:"attempts"`
-	LeaseToken string            `json:"lease_token,omitempty"`
-	Error      string            `json:"error,omitempty"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Version      string            `json:"version"`
+	Status       string            `json:"status"`
+	Input        json.RawMessage   `json:"input"`
+	Outputs      []json.RawMessage `json:"outputs"`
+	Step         int               `json:"step"`
+	Attempts     int               `json:"attempts"`
+	ApprovedStep int               `json:"approved_step"`
+	LeaseToken   string            `json:"lease_token,omitempty"`
+	Error        string            `json:"error,omitempty"`
 }
 type WorkflowLease struct {
 	Token string
@@ -165,18 +171,52 @@ type WorkflowStore interface {
 	Retry(context.Context, string) error
 }
 
+// IdempotentWorkflowStore adds keyed enqueue semantics without changing the
+// base WorkflowStore contract for custom stores.
+type IdempotentWorkflowStore interface {
+	EnqueueWithKey(context.Context, string, string, json.RawMessage, string) (string, error)
+}
+
+// WorkflowApprovalStore persists an approval gate at the active workflow step.
+type WorkflowApprovalStore interface {
+	AwaitApproval(context.Context, string, string) error
+	Approve(context.Context, string) error
+	Reject(context.Context, string, string) error
+}
+
 // Cancel prevents future steps from committing and invalidates any active lease.
 func (s *PostgresStore) Cancel(ctx context.Context, id, reason string) error {
 	if reason == "" {
 		reason = "cancelled by user"
 	}
-	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='cancelled',error=$2,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status IN ('queued','running')`, id, reason)
+	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='cancelled',error=$2,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status IN ('queued','running','waiting_approval')`, id, reason)
 	return leaseRows(res, err)
 }
 
 // Retry requeues a terminally failed workflow from its current step.
 func (s *PostgresStore) Retry(ctx context.Context, id string) error {
-	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='queued',attempts=0,error=NULL,available_at=now(),lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status='failed'`, id)
+	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='queued',attempts=0,approved_step=-1,error=NULL,available_at=now(),lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status='failed'`, id)
+	return leaseRows(res, err)
+}
+
+// AwaitApproval releases the active lease and leaves the workflow durably paused.
+func (s *PostgresStore) AwaitApproval(ctx context.Context, id, token string) error {
+	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='waiting_approval',lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status='running' AND lease_token=$2`, id, token)
+	return leaseRows(res, err)
+}
+
+// Approve queues a workflow paused at its current step and records that step's approval.
+func (s *PostgresStore) Approve(ctx context.Context, id string) error {
+	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='queued',approved_step=step,error=NULL,available_at=now(),updated_at=now() WHERE id=$1 AND status='waiting_approval'`, id)
+	return leaseRows(res, err)
+}
+
+// Reject fails a workflow paused for approval. Retry can reopen it for another decision.
+func (s *PostgresStore) Reject(ctx context.Context, id, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "workflow approval rejected"
+	}
+	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status='failed',error=$2,updated_at=now() WHERE id=$1 AND status='waiting_approval'`, id, reason)
 	return leaseRows(res, err)
 }
 
@@ -189,6 +229,19 @@ func (s *PostgresStore) Heartbeat(ctx context.Context, id, token string, lease t
 }
 
 func (s *PostgresStore) Enqueue(ctx context.Context, name, version string, input json.RawMessage) (string, error) {
+	return s.enqueue(ctx, name, version, input, "")
+}
+
+// EnqueueWithKey returns the original run when the same key and request are
+// submitted again. Reusing a key for a different workflow request is rejected.
+func (s *PostgresStore) EnqueueWithKey(ctx context.Context, name, version string, input json.RawMessage, key string) (string, error) {
+	if strings.TrimSpace(key) == "" || len(key) > 255 {
+		return "", errors.New("idempotency key must contain 1 to 255 non-whitespace characters")
+	}
+	return s.enqueue(ctx, name, version, input, key)
+}
+
+func (s *PostgresStore) enqueue(ctx context.Context, name, version string, input json.RawMessage, key string) (string, error) {
 	if name == "" || version == "" {
 		return "", errors.New("workflow name and version are required")
 	}
@@ -203,8 +256,28 @@ func (s *PostgresStore) Enqueue(ctx context.Context, name, version string, input
 		return "", err
 	}
 	id := hex.EncodeToString(idb)
-	_, err := s.DB.ExecContext(ctx, `INSERT INTO tel_workflows(id,name,version,input) VALUES($1,$2,$3,$4)`, id, name, version, string(input))
-	return id, err
+	if key == "" {
+		_, err := s.DB.ExecContext(ctx, `INSERT INTO tel_workflows(id,name,version,input) VALUES($1,$2,$3,$4)`, id, name, version, string(input))
+		return id, err
+	}
+	var inserted string
+	err := s.DB.QueryRowContext(ctx, `INSERT INTO tel_workflows(id,name,version,input,idempotency_key) VALUES($1,$2,$3,$4,$5) ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id`, id, name, version, string(input), key).Scan(&inserted)
+	if err == nil {
+		return inserted, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	var existingID, existingName, existingVersion string
+	var sameInput bool
+	err = s.DB.QueryRowContext(ctx, `SELECT id,name,version,input=$2::jsonb FROM tel_workflows WHERE idempotency_key=$1`, key, string(input)).Scan(&existingID, &existingName, &existingVersion, &sameInput)
+	if err != nil {
+		return "", err
+	}
+	if existingName != name || existingVersion != version || !sameInput {
+		return "", errors.New("idempotency key already belongs to a different workflow request")
+	}
+	return existingID, nil
 }
 func (s *PostgresStore) ClaimNext(ctx context.Context, lease time.Duration) (WorkflowRun, error) {
 	if lease <= 0 {
@@ -218,7 +291,7 @@ func (s *PostgresStore) ClaimNext(ctx context.Context, lease time.Duration) (Wor
 	var r WorkflowRun
 	var input, outputs []byte
 	var token string
-	err = tx.QueryRowContext(ctx, `SELECT id,name,version,input,outputs,step,attempts FROM tel_workflows WHERE ((status='queued' AND available_at<=now()) OR (status='running' AND lease_until<now())) ORDER BY available_at,created_at FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&r.ID, &r.Name, &r.Version, &input, &outputs, &r.Step, &r.Attempts)
+	err = tx.QueryRowContext(ctx, `SELECT id,name,version,input,outputs,step,attempts,approved_step FROM tel_workflows WHERE ((status='queued' AND available_at<=now()) OR (status='running' AND lease_until<now())) ORDER BY available_at,created_at FOR UPDATE SKIP LOCKED LIMIT 1`).Scan(&r.ID, &r.Name, &r.Version, &input, &outputs, &r.Step, &r.Attempts, &r.ApprovedStep)
 	if err != nil {
 		return r, err
 	}
@@ -277,7 +350,7 @@ func (s *PostgresStore) CommitStep(ctx context.Context, id, token string, output
 func (s *PostgresStore) Get(ctx context.Context, id string) (WorkflowRun, error) {
 	var r WorkflowRun
 	var input, outputs []byte
-	err := s.DB.QueryRowContext(ctx, `SELECT id,name,version,input,outputs,step,attempts,status,COALESCE(error,'') FROM tel_workflows WHERE id=$1`, id).Scan(&r.ID, &r.Name, &r.Version, &input, &outputs, &r.Step, &r.Attempts, &r.Status, &r.Error)
+	err := s.DB.QueryRowContext(ctx, `SELECT id,name,version,input,outputs,step,attempts,approved_step,status,COALESCE(error,'') FROM tel_workflows WHERE id=$1`, id).Scan(&r.ID, &r.Name, &r.Version, &input, &outputs, &r.Step, &r.Attempts, &r.ApprovedStep, &r.Status, &r.Error)
 	r.Input = json.RawMessage(input)
 	_ = json.Unmarshal(outputs, &r.Outputs)
 	return r, err
@@ -322,6 +395,13 @@ func (w *WorkflowWorker) RunOne(ctx context.Context) (bool, error) {
 	}
 	if run.Step < 0 || run.Step >= len(def.Steps) {
 		return true, w.Store.CommitStep(ctx, run.ID, run.LeaseToken, nil, true, "", 0, false)
+	}
+	if containsWorkflowStep(def.ApprovalSteps, run.Step) && run.ApprovedStep != run.Step {
+		approvalStore, ok := w.Store.(WorkflowApprovalStore)
+		if !ok {
+			return true, errors.New("workflow store does not support approval gates")
+		}
+		return true, approvalStore.AwaitApproval(ctx, run.ID, run.LeaseToken)
 	}
 	stepCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -369,4 +449,13 @@ func (w *WorkflowWorker) RunOne(ctx context.Context) (bool, error) {
 		return true, w.Store.CommitStep(ctx, run.ID, run.LeaseToken, nil, false, stepErr.Error(), w.RetryDelay, run.Attempts >= maxAttempts)
 	}
 	return true, w.Store.CommitStep(ctx, run.ID, run.LeaseToken, output, run.Step+1 >= len(def.Steps), "", 0, false)
+}
+
+func containsWorkflowStep(steps []int, target int) bool {
+	for _, step := range steps {
+		if step == target {
+			return true
+		}
+	}
+	return false
 }

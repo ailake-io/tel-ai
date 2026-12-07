@@ -62,7 +62,7 @@ asyncio.run(main())
 
 Esse snippet pressupõe Ollama ativo com `qwen2.5:3b`, o SDK Python instalado e o Engine compilado e disponível em `TEL_BIN` ou no `PATH`. Os comandos prontos para rodá-lo e exemplos equivalentes em TypeScript e Go estão em [`examples/`](examples/README.md). TypeScript usa `new Agent({...})`, `tool({...})` e schemas Zod; Go usa o pacote `github.com/tel-ai/tel/core` diretamente.
 
-Também é possível executar agentes sem tools a partir de [arquivos YAML ou JSON](docs/agent-config.md): `tel run --config examples/agents/assistant.yaml --input "Olá"`. As implementações de tools continuam no código da aplicação.
+Também é possível executar agentes sem tools a partir de [arquivos YAML ou JSON](docs/agent-config.md): `tel run --config examples/agents/assistant.yaml --input "Olá"`. Gere bundles verificáveis com `tel pack --config agent.yaml --output agent.telpack` e confira sua integridade com `tel bundle verify agent.telpack`. As implementações de tools continuam no código da aplicação. Workflows PostgreSQL aceitam chaves idempotentes de enqueue nos três SDKs.
 
 ## Desenvolvimento local
 
@@ -110,7 +110,7 @@ Como referência local, 20.000 iterações no Intel i7-6820HQ produziram 6,19 µ
 
 ## Limites atuais e próximos passos
 
-O Engine Go, os SDKs Python/TypeScript, workflows e salas de conversa PostgreSQL, vector stores local e pgvector, checkpoints, traces locais/OTLP, evals, sandbox WASM, fallback de providers, aprovação de tools e filtros de metadata estão implementados. A validação local com Ollama cobre tool calling nos três SDKs, saída estruturada, eval com judge e embeddings com pgvector. A exportação OTLP foi verificada contra um collector local, e uma execução de 30.000 workflows PostgreSQL terminou a cerca de 289 workflows/s neste host ([detalhes e condições](docs/benchmarking.md)). Ainda faltam validação de providers com contas hospedadas, OTLP contra collector remoto autenticado, soak prolongado em infraestrutura representativa e publicação em registries Python/npm. Consulte [sandbox WASM](docs/sandbox.md), [vector stores](docs/vector-store.md), [colaboração entre agentes](docs/agent-collaboration.md), [integrações](docs/integrations.md) e [evals](docs/evals.md).
+O Engine Go, os SDKs Python/TypeScript, workflows e salas de conversa PostgreSQL, vector stores local e pgvector, checkpoints, traces locais/OTLP, evals, sandbox WASM, fallback de providers, aprovação de tools e filtros de metadata estão implementados. A validação local com Ollama cobre tool calling nos três SDKs, saída estruturada, eval com judge e embeddings com pgvector. A exportação OTLP foi verificada contra um collector local, e uma execução de 100.000 workflows PostgreSQL terminou em 369,5 segundos com oito workers ([detalhes e condições](docs/benchmarking.md)). Ainda faltam validação de providers com contas hospedadas, OTLP contra collector remoto autenticado, soak prolongado em infraestrutura representativa e publicação em registries Python/npm. Consulte [sandbox WASM](docs/sandbox.md), [vector stores](docs/vector-store.md), [colaboração entre agentes](docs/agent-collaboration.md), [integrações](docs/integrations.md) e [evals](docs/evals.md).
 
 ## Compatibilidade de modelos
 

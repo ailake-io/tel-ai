@@ -132,6 +132,61 @@ func TestPostgresWorkersDrainQueueConcurrently(t *testing.T) {
 	}
 }
 
+func TestPostgresWorkflowEnqueueIdempotency(t *testing.T) {
+	store := testPostgresStore(t)
+	ctx := context.Background()
+	first, err := store.EnqueueWithKey(ctx, "invoice", "v1", json.RawMessage(`{"id":"i-1","amount":12}`), "invoice:i-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := store.EnqueueWithKey(ctx, "invoice", "v1", json.RawMessage(`{"amount":12,"id":"i-1"}`), "invoice:i-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry != first {
+		t.Fatalf("duplicate request created run %q; want %q", retry, first)
+	}
+	if _, err := store.EnqueueWithKey(ctx, "invoice", "v1", json.RawMessage(`{"id":"i-1","amount":13}`), "invoice:i-1"); err == nil {
+		t.Fatal("reusing an idempotency key for different input should fail")
+	}
+	if _, err := store.EnqueueWithKey(ctx, "invoice", "v1", json.RawMessage(`null`), " "); err == nil {
+		t.Fatal("blank idempotency key should fail")
+	}
+}
+
+func TestPostgresWorkflowApprovalPersistsAcrossWorkerClaims(t *testing.T) {
+	store := testPostgresStore(t)
+	ctx := context.Background()
+	id, err := store.Enqueue(ctx, "invoice", "v1", json.RawMessage(`{"id":"i-2"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := store.ClaimNext(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.ID != id {
+		t.Fatalf("claimed %s, want %s", claimed.ID, id)
+	}
+	if err := store.AwaitApproval(ctx, claimed.ID, claimed.LeaseToken); err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := store.Get(ctx, id)
+	if err != nil || waiting.Status != "waiting_approval" {
+		t.Fatalf("waiting run = %+v, err=%v", waiting, err)
+	}
+	if err := store.Approve(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := store.ClaimNext(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.ID != id || resumed.ApprovedStep != resumed.Step {
+		t.Fatalf("resumed run = %+v", resumed)
+	}
+}
+
 func TestPostgresConversationAndPgvectorAdapters(t *testing.T) {
 	store := testPostgresStore(t)
 	ctx := context.Background()

@@ -131,17 +131,19 @@ export interface WorkflowDefinition {
   name: string;
   version: string;
   steps: Array<(input: unknown, previous: unknown, signal?: AbortSignal) => unknown | Promise<unknown>>;
+  approvalSteps?: number[];
 }
 
 export interface WorkflowRun {
   id: string;
   name: string;
   version: string;
-  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  status: 'queued' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled';
   input: unknown;
   outputs: unknown[];
   step: number;
   attempts: number;
+  approved_step?: number;
   lease_token?: string;
   error?: string;
 }
@@ -155,6 +157,9 @@ export class WorkflowWorker {
     for (const definition of definitions) {
       const key = `${definition.name}@${definition.version}`;
       if (this.definitions.has(key)) throw new Error(`duplicate workflow definition ${key}`);
+      if (definition.approvalSteps?.some((step) => !Number.isInteger(step) || step < 0 || step >= definition.steps.length)) {
+        throw new Error(`approvalSteps for ${key} must reference valid zero-based step indexes`);
+      }
       this.definitions.set(key, definition);
     }
     if ((options.leaseSeconds ?? 30) <= 0 || (options.retryDelaySeconds ?? 1) < 0 ||
@@ -163,8 +168,8 @@ export class WorkflowWorker {
     }
   }
 
-  async enqueue(name: string, version: string, input: unknown): Promise<string> {
-    const response = await this.command({ action: 'enqueue', name, version, input });
+  async enqueue(name: string, version: string, input: unknown, options: { idempotencyKey?: string } = {}): Promise<string> {
+    const response = await this.command({ action: 'enqueue', name, version, input, idempotency_key: options.idempotencyKey });
     return String(response.id);
   }
 
@@ -174,6 +179,10 @@ export class WorkflowWorker {
 
   async retry(id: string): Promise<void> { await this.command({ action: 'retry', id }); }
 
+  async approve(id: string): Promise<void> { await this.command({ action: 'approve', id }); }
+
+  async reject(id: string, reason?: string): Promise<void> { await this.command({ action: 'reject', id, reason }); }
+
   async runOnce(): Promise<boolean> {
     const leaseMillis = Math.trunc((this.options.leaseSeconds ?? 30) * 1000);
     const claim = await this.command({ action: 'claim', lease_millis: leaseMillis });
@@ -182,6 +191,10 @@ export class WorkflowWorker {
     const definition = this.definitions.get(`${run.name}@${run.version}`);
     if (!definition) {
       await this.commit(run, { failure: `workflow definition ${run.name}@${run.version} is unavailable`, terminal: true });
+      return true;
+    }
+    if (definition.approvalSteps?.includes(run.step) && run.approved_step !== run.step) {
+      await this.command({ action: 'await_approval', id: run.id, lease_token: run.lease_token });
       return true;
     }
     if (run.step >= definition.steps.length) { await this.commit(run, { done: true }); return true; }

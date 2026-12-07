@@ -1,5 +1,6 @@
 import asyncio
 import json
+import json
 import os
 import tempfile
 import unittest
@@ -219,6 +220,44 @@ class SDKTests(unittest.TestCase):
             {"action": "cancel", "id": "run-1", "reason": "stop"},
             {"action": "retry", "id": "run-2"},
         ])
+
+    def test_workflow_approval_gate_pauses_before_protected_step(self):
+        called = []
+        async def step(_input, _previous):
+            called.append(True)
+            return {"charged": True}
+        async def exercise():
+            worker = WorkflowWorker([WorkflowDefinition("invoice", "v1", [step], approval_steps=(0,))])
+            actions = []
+            async def command(payload):
+                actions.append(payload)
+                if payload["action"] == "claim":
+                    return {"claimed": True, "run": {"id": "r1", "name": "invoice", "version": "v1", "step": 0, "attempts": 1, "approved_step": -1, "input": {}, "outputs": [], "lease_token": "l1"}}
+                return {"ok": True}
+            worker._command = command
+            result = await worker.run_once()
+            return result, actions
+        result, actions = asyncio.run(exercise())
+        self.assertTrue(result)
+        self.assertEqual(called, [])
+        self.assertEqual(actions[1]["action"], "await_approval")
+
+    def test_workflow_enqueue_follows_shared_idempotency_contract_vector(self):
+        from pathlib import Path
+        vector_path = Path(__file__).resolve().parents[3] / "testdata/contracts/workflow_enqueue.json"
+        vector = json.loads(vector_path.read_text())
+        async def exercise():
+            worker = WorkflowWorker([])
+            actions = []
+            async def command(payload):
+                actions.append(payload)
+                return {"id": "run-1"}
+            worker._command = command
+            result = await worker.enqueue(vector["name"], vector["version"], vector["input"], idempotency_key=vector["idempotency_key"])
+            return result, actions
+        result, actions = asyncio.run(exercise())
+        self.assertEqual(result, "run-1")
+        self.assertEqual(actions, [vector])
 
     def test_workflow_lease_loss_signals_a_cooperative_python_step(self):
         observed = []

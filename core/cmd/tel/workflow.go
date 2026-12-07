@@ -17,6 +17,7 @@ type workflowCommand struct {
 	Action           string          `json:"action"`
 	Name             string          `json:"name,omitempty"`
 	Version          string          `json:"version,omitempty"`
+	IdempotencyKey   string          `json:"idempotency_key,omitempty"`
 	Input            json.RawMessage `json:"input,omitempty"`
 	ID               string          `json:"id,omitempty"`
 	LeaseToken       string          `json:"lease_token,omitempty"`
@@ -53,7 +54,17 @@ func runWorkflowCommand(args []string) error {
 	var result any
 	switch command.Action {
 	case "enqueue":
-		id, err := workflowStore.Enqueue(ctx, command.Name, command.Version, command.Input)
+		var id string
+		var err error
+		if command.IdempotencyKey != "" {
+			store, ok := workflowStore.(tel.IdempotentWorkflowStore)
+			if !ok {
+				return errors.New("workflow store does not support idempotent enqueue")
+			}
+			id, err = store.EnqueueWithKey(ctx, command.Name, command.Version, command.Input, command.IdempotencyKey)
+		} else {
+			id, err = workflowStore.Enqueue(ctx, command.Name, command.Version, command.Input)
+		}
 		if err != nil {
 			return err
 		}
@@ -94,6 +105,25 @@ func runWorkflowCommand(args []string) error {
 	case "retry":
 		if err := workflowStore.Retry(ctx, command.ID); err != nil {
 			return err
+		}
+		result = map[string]bool{"ok": true}
+	case "await_approval", "approve", "reject":
+		approvalStore, ok := workflowStore.(tel.WorkflowApprovalStore)
+		if !ok {
+			return errors.New("workflow store does not support approval gates")
+		}
+		if command.Action == "await_approval" {
+			if err := approvalStore.AwaitApproval(ctx, command.ID, command.LeaseToken); err != nil {
+				return err
+			}
+		} else if command.Action == "approve" {
+			if err := approvalStore.Approve(ctx, command.ID); err != nil {
+				return err
+			}
+		} else {
+			if err := approvalStore.Reject(ctx, command.ID, command.Reason); err != nil {
+				return err
+			}
 		}
 		result = map[string]bool{"ok": true}
 	default:
