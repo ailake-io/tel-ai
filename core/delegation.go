@@ -39,7 +39,7 @@ func (c *runControl) consumeStep() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.steps >= c.maxSteps {
-		return fmt.Errorf("shared agent step budget exhausted: maximum is %d", c.maxSteps)
+		return fmt.Errorf("shared agent step budget exhausted: used %d, maximum is %d", c.steps, c.maxSteps)
 	}
 	c.steps++
 	return nil

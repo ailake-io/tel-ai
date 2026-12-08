@@ -15,16 +15,18 @@ import (
 )
 
 type evalSpec struct {
-	Model           string              `json:"model"`
-	Instructions    string              `json:"instructions"`
-	Provider        stdioProviderConfig `json:"provider"`
-	MaxSteps        uint32              `json:"max_steps"`
-	MaxOutputTokens uint32              `json:"max_output_tokens"`
-	TimeoutMillis   uint32              `json:"timeout_millis"`
-	OutputSchema    json.RawMessage     `json:"output_schema,omitempty"`
-	Tools           []evalTool          `json:"tools,omitempty"`
-	Cases           []evalCase          `json:"cases"`
-	Judge           *evalJudge          `json:"judge,omitempty"`
+	Model           string                 `json:"model"`
+	Instructions    string                 `json:"instructions"`
+	Provider        stdioProviderConfig    `json:"provider"`
+	MaxSteps        uint32                 `json:"max_steps"`
+	MaxOutputTokens uint32                 `json:"max_output_tokens"`
+	TimeoutMillis   uint32                 `json:"timeout_millis"`
+	OutputSchema    json.RawMessage        `json:"output_schema,omitempty"`
+	Tools           []evalTool             `json:"tools,omitempty"`
+	RequiredTools   []string               `json:"required_tools,omitempty"`
+	ToolSequence    []tel.ToolSequenceStep `json:"tool_sequence,omitempty"`
+	Cases           []evalCase             `json:"cases"`
+	Judge           *evalJudge             `json:"judge,omitempty"`
 }
 
 type evalTool struct {
@@ -42,21 +44,23 @@ type evalJudge struct {
 }
 
 type evalCase struct {
-	ID       string `json:"id,omitempty"`
-	Input    string `json:"input"`
-	Expected string `json:"expected"`
-	Match    string `json:"match,omitempty"`
-	Rubric   string `json:"rubric,omitempty"`
+	ID                string   `json:"id,omitempty"`
+	Input             string   `json:"input"`
+	Expected          string   `json:"expected"`
+	Match             string   `json:"match,omitempty"`
+	Rubric            string   `json:"rubric,omitempty"`
+	ExpectedToolCalls []string `json:"expected_tool_calls,omitempty"`
 }
 
 type evalCaseResult struct {
-	ID          string `json:"id"`
-	Passed      bool   `json:"passed"`
-	Expected    string `json:"expected"`
-	Output      string `json:"output,omitempty"`
-	RunID       string `json:"run_id,omitempty"`
-	Error       string `json:"error,omitempty"`
-	JudgeReason string `json:"judge_reason,omitempty"`
+	ID          string   `json:"id"`
+	Passed      bool     `json:"passed"`
+	Expected    string   `json:"expected"`
+	Output      string   `json:"output,omitempty"`
+	RunID       string   `json:"run_id,omitempty"`
+	Error       string   `json:"error,omitempty"`
+	JudgeReason string   `json:"judge_reason,omitempty"`
+	ToolCalls   []string `json:"tool_calls,omitempty"`
 }
 
 type evalReport struct {
@@ -95,6 +99,11 @@ func runEval(args []string) error {
 			}
 		default:
 			return fmt.Errorf("case %d uses unsupported match mode %q", index+1, testCase.Match)
+		}
+		for _, toolName := range testCase.ExpectedToolCalls {
+			if !hasEvalTool(spec.Tools, toolName) {
+				return fmt.Errorf("case %d expects unknown tool %q", index+1, toolName)
+			}
 		}
 	}
 	if spec.MaxSteps == 0 {
@@ -145,7 +154,8 @@ func runEval(args []string) error {
 	}
 	agent, err := tel.NewAgent(tel.AgentConfig{
 		Name: "eval", Model: spec.Model, Provider: provider, Instructions: spec.Instructions,
-		Tools: tools, OutputSchema: spec.OutputSchema, MaxSteps: spec.MaxSteps, MaxOutputTokens: spec.MaxOutputTokens,
+		Tools: tools, RequiredTools: spec.RequiredTools, ToolSequence: spec.ToolSequence,
+		OutputSchema: spec.OutputSchema, MaxSteps: spec.MaxSteps, MaxOutputTokens: spec.MaxOutputTokens,
 		Timeout: time.Duration(spec.TimeoutMillis) * time.Millisecond, TraceStore: traceStore,
 	})
 	if err != nil {
@@ -158,20 +168,34 @@ func runEval(args []string) error {
 			id = fmt.Sprintf("case-%d", index+1)
 		}
 		caseResult := evalCaseResult{ID: id, Expected: testCase.Expected}
-		result, runErr := agent.Run(context.Background(), testCase.Input, nil)
+		var toolCalls []string
+		result, runErr := agent.Run(context.Background(), testCase.Input, func(event tel.Event) {
+			if event.Type == "tool.completed" {
+				toolCalls = append(toolCalls, event.Tool)
+			}
+		})
+		caseResult.ToolCalls = toolCalls
+		toolCallsMatch := testCase.ExpectedToolCalls == nil || sameToolCallSequence(testCase.ExpectedToolCalls, toolCalls)
+		if !toolCallsMatch {
+			caseResult.Error = fmt.Sprintf("tool call sequence mismatch: expected %v, got %v", testCase.ExpectedToolCalls, toolCalls)
+		}
 		if runErr != nil {
 			caseResult.Error = runErr.Error()
 		} else {
 			caseResult.Output = result.Output
 			caseResult.RunID = result.RunID
 			if testCase.Match == "judge" {
-				caseResult.Passed, caseResult.JudgeReason, err = judgeEvalOutput(context.Background(), judgeProvider, spec.Judge, testCase, result.Output)
+				judgePassed, reason, judgeErr := judgeEvalOutput(context.Background(), judgeProvider, spec.Judge, testCase, result.Output)
+				caseResult.Passed = judgePassed && toolCallsMatch
+				caseResult.JudgeReason, err = reason, judgeErr
 				if err != nil {
 					caseResult.Passed = false
 					caseResult.Error = fmt.Sprintf("judge: %v", err)
 				}
 			} else {
-				caseResult.Passed, err = compareEvalOutput(testCase.Match, result.Output, testCase.Expected)
+				outputPassed, compareErr := compareEvalOutput(testCase.Match, result.Output, testCase.Expected)
+				caseResult.Passed = outputPassed && toolCallsMatch
+				err = compareErr
 				if err != nil {
 					return fmt.Errorf("case %s: %w", id, err)
 				}
@@ -191,6 +215,27 @@ func runEval(args []string) error {
 		return fmt.Errorf("evaluation failed: %d/%d cases passed", report.Passed, report.Total)
 	}
 	return nil
+}
+
+func hasEvalTool(tools []evalTool, name string) bool {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func sameToolCallSequence(expected, actual []string) bool {
+	if len(expected) != len(actual) {
+		return false
+	}
+	for index := range expected {
+		if expected[index] != actual[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func buildEvalTools(specs []evalTool) ([]tel.Tool, error) {

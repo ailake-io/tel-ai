@@ -24,7 +24,7 @@ async def main() -> None:
             api_key_env=os.getenv("TEL_API_KEY_ENV") or None,
         ),
         max_output_tokens=256,
-        timeout=45,
+        timeout=float(os.getenv("TEL_TIMEOUT_SECONDS", "45")),
     )
     result = await agent.run("O tel-ai usa um Engine Go, SDKs para Python e TypeScript, tools locais e traces.")
     print(result.output.model_dump_json(indent=2))

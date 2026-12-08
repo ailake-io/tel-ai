@@ -715,6 +715,10 @@ export interface AgentConfig<TOutput extends z.ZodType = z.ZodType> {
   model: string;
   instructions: string;
   tools?: ToolDefinition[];
+  /** Require each listed tool to be called at least once before a successful answer. */
+  requiredTools?: string[];
+  /** Execute these tool calls in order before asking the model to answer. */
+  toolSequence?: ToolSequenceStep[];
   outputSchema?: TOutput;
   provider?: ProviderConfig;
   maxSteps?: number;
@@ -728,6 +732,11 @@ export interface AgentConfig<TOutput extends z.ZodType = z.ZodType> {
   retryInitialBackoff?: number;
   retryMaxBackoff?: number;
   approveTool?: (request: { tool: string; arguments: Record<string, unknown>; callId: string }) => boolean | Promise<boolean>;
+}
+
+export interface ToolSequenceStep {
+  tool: string;
+  arguments: Record<string, unknown>;
 }
 
 interface ToolCallEvent {
@@ -774,6 +783,8 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
         ? `${config.instructions}\n\nAvailable skills (activate only when relevant using activate_skill):\n${config.skills.map((skill) => `- ${skill.name}: ${skill.description}`).join('\n')}`
         : config.instructions,
       tools: [...(config.tools ?? []), ...skillTools],
+      requiredTools: [...(config.requiredTools ?? [])],
+      toolSequence: [...(config.toolSequence ?? [])],
       maxSteps: config.maxSteps ?? 5,
       maxOutputTokens: config.maxOutputTokens ?? 1024,
       timeout: config.timeout ?? 60,
@@ -798,6 +809,24 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
     }
     if ((this.config.tools ?? []).some((item) => item.subagent !== undefined) && this.config.maxDelegationDepth === 0) {
       throw new Error('subagent tools require maxDelegationDepth > 0');
+    }
+    const requiredTools = this.config.requiredTools ?? [];
+    if (requiredTools.some((name) => !name.trim()) || new Set(requiredTools).size !== requiredTools.length) {
+      throw new Error('requiredTools must contain unique, non-empty tool names');
+    }
+    const availableTools = new Set((this.config.tools ?? []).map((item) => item.name));
+    const missingRequired = requiredTools.filter((name) => !availableTools.has(name));
+    if (missingRequired.length) throw new Error(`requiredTools are not configured: ${missingRequired.join(', ')}`);
+    if (this.config.toolSequence!.length >= this.config.maxSteps!) {
+      throw new Error('toolSequence must leave at least one model step');
+    }
+    for (const [index, step] of this.config.toolSequence!.entries()) {
+      if (!step || typeof step.tool !== 'string' || !availableTools.has(step.tool)) {
+        throw new Error(`toolSequence step ${index} references an unconfigured tool`);
+      }
+      if (!step.arguments || typeof step.arguments !== 'object' || Array.isArray(step.arguments)) {
+        throw new Error(`toolSequence step ${index} arguments must be an object`);
+      }
     }
   }
 
@@ -872,6 +901,8 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
         sandbox_module: item.sandboxModule ? Buffer.from(item.sandboxModule).toString('base64') : undefined,
         sandbox: item.sandboxConfig,
       })),
+      required_tools: this.config.requiredTools,
+      tool_sequence: this.config.toolSequence,
     };
 
     const controller = new AbortController();

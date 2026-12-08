@@ -1,0 +1,27 @@
+{
+  "model": "qwen2.5:3b",
+  "instructions": "Use a ferramenta lookup para consultar a informação solicitada e responda de forma concisa.",
+  "provider": {
+    "type": "openai-compatible",
+    "name": "ollama",
+    "base_url": "http://localhost:11434/v1",
+    "capabilities": { "tool_calling": true }
+  },
+  "required_tools": ["lookup"],
+  "max_steps": 4,
+  "max_output_tokens": 128,
+  "timeout_millis": 120000,
+  "tools": [{
+    "name": "lookup",
+    "description": "Busca informação determinística nos dados da avaliação.",
+    "input_schema": { "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] },
+    "mock_output": { "status": "shipped" }
+  }],
+  "cases": [{
+    "id": "tool-obrigatoria",
+    "input": "Consulte o status e informe o resultado.",
+    "expected": "shipped",
+    "match": "contains",
+    "expected_tool_calls": ["lookup"]
+  }]
+}

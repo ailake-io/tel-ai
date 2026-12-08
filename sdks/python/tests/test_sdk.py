@@ -13,6 +13,30 @@ from tel import Agent, AgentRunError, FileMemoryStore, FileVectorStore, InMemory
 
 
 class SDKTests(unittest.TestCase):
+    def test_agent_validates_required_tools(self):
+        with self.assertRaisesRegex(ValueError, "not configured"):
+            Agent(model="local", instructions="Use it.", required_tools=["missing"])
+        @tool
+        def lookup() -> dict[str, bool]:
+            """Look up a fixture."""
+            return {"ok": True}
+        with self.assertRaisesRegex(ValueError, "unique"):
+            Agent(model="local", instructions="Use it.", tools=[lookup], required_tools=["lookup", "lookup"])
+        agent = Agent(model="local", instructions="Use it.", tools=[lookup], required_tools=["lookup"])
+        self.assertEqual(agent.required_tools, ["lookup"])
+
+    def test_agent_validates_deterministic_tool_sequence(self):
+        @tool
+        def lookup(query: str) -> dict[str, str]:
+            """Look up a fixture."""
+            return {"query": query}
+        with self.assertRaisesRegex(ValueError, "unconfigured"):
+            Agent(model="local", instructions="Use it.", tool_sequence=[{"tool": "missing", "arguments": {}}])
+        with self.assertRaisesRegex(ValueError, "leave at least one"):
+            Agent(model="local", instructions="Use it.", tools=[lookup], max_steps=1, tool_sequence=[{"tool": "lookup", "arguments": {}}])
+        agent = Agent(model="local", instructions="Use it.", tools=[lookup], tool_sequence=[{"tool": "lookup", "arguments": {"query": {"$ref": "input"}}}])
+        self.assertEqual(agent.tool_sequence[0]["tool"], "lookup")
+
     def test_postgres_adapters_use_injected_psycopg_connection_factory(self):
         class Connection:
             statements = []
