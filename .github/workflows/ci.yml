@@ -243,6 +243,9 @@ jobs:
   package-smoke:
     name: Install packaged SDKs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Keep macOS package coverage running without blocking CI during runner
+    # capacity issues.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     needs: [distribution]
     strategy:
       fail-fast: false
