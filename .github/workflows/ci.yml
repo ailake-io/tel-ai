@@ -123,11 +123,10 @@ jobs:
     name: Clean runner smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Temporarily skip macOS runners while GitHub-hosted capacity is unstable.
-    if: ${{ matrix.os != 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -243,12 +242,11 @@ jobs:
     name: Install packaged SDKs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Temporarily skip macOS runners while GitHub-hosted capacity is unstable.
-    if: ${{ matrix.os != 'macos-latest' }}
     needs: [distribution]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
