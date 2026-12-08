@@ -122,6 +122,9 @@ jobs:
   platform-smoke:
     name: Clean runner smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Keep macOS coverage running, but do not block CI while GitHub-hosted
+    # macOS runners are experiencing capacity issues.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
