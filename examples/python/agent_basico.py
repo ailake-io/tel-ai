@@ -21,6 +21,7 @@ async def main() -> None:
         model=model,
         instructions="Você deve chamar consultar_clima antes de responder. Não invente temperaturas; use a resposta da ferramenta.",
         tools=[consultar_clima],
+        required_tools=["consultar_clima"],
         provider=Provider.openai_compatible(
             base_url,
             name=os.getenv("TEL_PROVIDER", "ollama"),
@@ -28,7 +29,7 @@ async def main() -> None:
         ),
         max_steps=4,
         max_output_tokens=256,
-        timeout=45,
+        timeout=float(os.getenv("TEL_TIMEOUT_SECONDS", "45")),
         stream=True,
         max_retries=2,
     )

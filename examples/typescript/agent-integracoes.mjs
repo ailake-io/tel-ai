@@ -19,13 +19,16 @@ const provider = Provider.openAICompatible({
   apiKeyEnv: process.env.TEL_API_KEY_ENV,
 });
 const model = process.env.TEL_MODEL ?? 'qwen2.5:3b';
+const timeout = Number(process.env.TEL_TIMEOUT_SECONDS ?? 180);
+const maxSteps = Number(process.env.TEL_MAX_STEPS ?? 10);
+const maxOutputTokens = Number(process.env.TEL_MAX_OUTPUT_TOKENS ?? 1024);
 const researcher = new Agent({
   model,
   instructions: 'Resuma somente os fatos que receber na pergunta, sem acrescentar conhecimento externo.',
   provider,
-  maxSteps: 3,
+  maxSteps,
   maxOutputTokens: 256,
-  timeout: 45,
+  timeout,
 });
 const skills = loadSkills('examples/skills');
 const searchTool = retrieverTool(searchDocuments, { topK: 2 });
@@ -34,29 +37,38 @@ console.log('Resultado direto da busca:', await searchTool.execute({ query: 'ski
 
 const agent = new Agent({
   model,
-  instructions: 'Em cada resposta, chame search_knowledge primeiro e passe o resultado para verificar_fato. Quando o pedido for sobre resumo, também ative a skill resumo e siga suas instruções. Não responda sem consultar os documentos.',
+  instructions: 'A skill, a busca e a verificação já foram executadas antes desta geração. Responda diretamente à pergunta usando as evidências no contexto. Se elas responderem à pergunta, não solicite outro documento nem repita as tools.',
   provider,
   tools: [
     searchTool,
     subagentTool('verificar_fato', 'Delegue uma verificação curta.', researcher),
   ],
   skills: loadSkills('examples/skills'),
+  toolSequence: [
+    { tool: 'activate_skill', arguments: { skill: 'resumo' } },
+    { tool: 'search_knowledge', arguments: { query: { $ref: 'input' } } },
+    { tool: 'verificar_fato', arguments: { input: { $ref: 'steps.1.output_text' } } },
+  ],
   maxDelegationDepth: 1,
-  maxSteps: 6,
-  maxOutputTokens: 400,
-  timeout: 60,
+  maxSteps,
+  maxOutputTokens,
+  timeout,
 });
 
 const thread = agent.thread('demo-documentacao');
 const onEvent = (event) => {
   if (event.type === 'tool.call') console.log('Tool chamada pelo modelo:', event.tool);
 };
-console.log('Primeira resposta:', (await thread.run(
-  'Busque as instruções de resumo nos documentos, delegue a verificação do resultado e responda usando a skill resumo.',
+const first = await thread.run(
+  'Resuma em até três frases as informações encontradas sobre a skill resumo.',
   { onEvent },
-)).output);
-console.log('Segunda resposta:', (await thread.run(
-  'Busque nos documentos onde o runtime guarda os traces, delegue a verificação e informe o local.',
+);
+const second = await thread.run(
+  'Qual é o caminho dos traces mencionado nos documentos? Responda diretamente com o caminho.',
   { onEvent },
-)).output);
+);
+console.log('Primeira resposta:', first.output);
+console.log('Segunda resposta:', second.output);
+console.log('Etapas compartilhadas — primeira resposta:', first.steps);
+console.log('Etapas compartilhadas — segunda resposta:', second.steps);
 console.log('Os dois turnos foram gravados em .tel/memory.');

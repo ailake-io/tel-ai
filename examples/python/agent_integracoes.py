@@ -34,9 +34,9 @@ async def main() -> None:
         model=os.getenv("TEL_MODEL", "qwen2.5:3b"),
         instructions="Resuma somente os fatos que receber na pergunta, sem acrescentar conhecimento externo.",
         provider=provider,
-        max_steps=3,
+        max_steps=int(os.getenv("TEL_MAX_STEPS", "10")),
         max_output_tokens=256,
-        timeout=45,
+        timeout=float(os.getenv("TEL_TIMEOUT_SECONDS", "180")),
     )
     skills = load_skills("examples/skills")
     search_tool = retriever_tool(buscar_documentos, top_k=2)
@@ -45,17 +45,22 @@ async def main() -> None:
 
     agent = Agent(
         model=os.getenv("TEL_MODEL", "qwen2.5:3b"),
-        instructions="Em cada resposta, chame search_knowledge primeiro e passe o resultado para verificar_fato. Quando o pedido for sobre resumo, também ative a skill resumo e siga suas instruções. Não responda sem consultar os documentos.",
+        instructions="A skill, a busca e a verificação já foram executadas antes desta geração. Responda diretamente à pergunta usando as evidências no contexto. Se elas responderem à pergunta, não solicite outro documento nem repita as tools.",
         provider=provider,
         tools=[
             search_tool,
             subagent_tool("verificar_fato", "Delegue uma verificação curta.", researcher),
         ],
         skills=load_skills("examples/skills"),
+        tool_sequence=[
+            {"tool": "activate_skill", "arguments": {"skill": "resumo"}},
+            {"tool": "search_knowledge", "arguments": {"query": {"$ref": "input"}}},
+            {"tool": "verificar_fato", "arguments": {"input": {"$ref": "steps.1.output_text"}}},
+        ],
         max_delegation_depth=1,
-        max_steps=6,
-        max_output_tokens=400,
-        timeout=60,
+        max_steps=int(os.getenv("TEL_MAX_STEPS", "10")),
+        max_output_tokens=int(os.getenv("TEL_MAX_OUTPUT_TOKENS", "1024")),
+        timeout=float(os.getenv("TEL_TIMEOUT_SECONDS", "180")),
     )
     thread = agent.thread("demo-documentacao")
     def show_tool_call(event: dict[str, object]) -> None:
@@ -63,15 +68,17 @@ async def main() -> None:
             print("Tool chamada pelo modelo:", event.get("tool"))
 
     first = await thread.run(
-        "Busque as instruções de resumo nos documentos, delegue a verificação do resultado e responda usando a skill resumo.",
+        "Resuma em até três frases as informações encontradas sobre a skill resumo.",
         on_event=show_tool_call,
     )
     second = await thread.run(
-        "Busque nos documentos onde o runtime guarda os traces, delegue a verificação e informe o local.",
+        "Qual é o caminho dos traces mencionado nos documentos? Responda diretamente com o caminho.",
         on_event=show_tool_call,
     )
     print("Primeira resposta:", first.output)
     print("Segunda resposta:", second.output)
+    print("Etapas compartilhadas — primeira resposta:", first.steps)
+    print("Etapas compartilhadas — segunda resposta:", second.steps)
     print("Os dois turnos foram gravados em .tel/memory.")
 
 

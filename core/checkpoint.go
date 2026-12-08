@@ -41,6 +41,8 @@ type RunCheckpoint struct {
 	ControlSteps          uint32                       `json:"control_steps,omitempty"`
 	ControlInputTokens    uint32                       `json:"control_input_tokens,omitempty"`
 	ControlOutputTokens   uint32                       `json:"control_output_tokens,omitempty"`
+	ToolSequenceProgress  uint32                       `json:"tool_sequence_progress,omitempty"`
+	ToolSequenceOutputs   []json.RawMessage            `json:"tool_sequence_outputs,omitempty"`
 	PendingToolCalls      []providers.ToolCall         `json:"pending_tool_calls,omitempty"`
 	CompletedToolMessages map[string]providers.Message `json:"completed_tool_messages,omitempty"`
 	Events                []Event                      `json:"events,omitempty"`

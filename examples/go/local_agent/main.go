@@ -49,13 +49,20 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	timeoutSeconds := 45.0
+	if value := os.Getenv("TEL_TIMEOUT_SECONDS"); value != "" {
+		if _, err := fmt.Sscanf(value, "%f", &timeoutSeconds); err != nil || timeoutSeconds <= 0 {
+			fatal(fmt.Errorf("TEL_TIMEOUT_SECONDS must be a positive number"))
+		}
+	}
 	agent, err := tel.NewAgent(tel.AgentConfig{
 		Model:           model,
 		Provider:        provider,
 		Instructions:    "Sempre use lookup antes de responder perguntas sobre tel-ai. Não invente fatos; resuma o resultado da ferramenta.",
+		RequiredTools:   []string{"lookup"},
 		MaxSteps:        4,
 		MaxOutputTokens: 512,
-		Timeout:         45 * time.Second,
+		Timeout:         time.Duration(timeoutSeconds * float64(time.Second)),
 		TraceStore:      traceStore,
 		Tools: []tel.Tool{{
 			Name:        "lookup",

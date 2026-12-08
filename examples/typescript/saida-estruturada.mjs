@@ -11,7 +11,7 @@ const agent = new Agent({
     apiKeyEnv: process.env.TEL_API_KEY_ENV,
   }),
   maxOutputTokens: 256,
-  timeout: 45,
+  timeout: Number(process.env.TEL_TIMEOUT_SECONDS ?? 45),
 });
 
 const result = await agent.run('O tel-ai usa um Engine Go, SDKs para Python e TypeScript, tools locais e traces.');

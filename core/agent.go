@@ -31,6 +31,14 @@ type Tool struct {
 	RequiresApproval     bool
 }
 
+// ToolSequenceStep describes one tool call executed by the Engine before it
+// asks the model to answer. Argument objects may use {"$ref":"input"},
+// {"$ref":"steps.N.output"}, or {"$ref":"steps.N.output_text"} values.
+type ToolSequenceStep struct {
+	Tool      string          `json:"tool"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
 type ToolApprovalFunc func(context.Context, Tool, json.RawMessage) (bool, error)
 
 type AgentConfig struct {
@@ -42,6 +50,8 @@ type AgentConfig struct {
 	RetryPolicy        providers.RetryPolicy
 	Instructions       string
 	Tools              []Tool
+	RequiredTools      []string
+	ToolSequence       []ToolSequenceStep
 	Skills             []Skill
 	OutputSchema       json.RawMessage
 	MaxSteps           uint32
@@ -161,6 +171,34 @@ func NewAgent(config AgentConfig) (*Agent, error) {
 			return nil, fmt.Errorf("%w: delegated tools require max delegation depth", ErrInvalidAgent)
 		}
 		tools[tool.Name] = *tool
+	}
+	seenRequired := make(map[string]struct{}, len(config.RequiredTools))
+	for _, name := range config.RequiredTools {
+		if _, ok := tools[name]; !ok {
+			return nil, fmt.Errorf("%w: required tool %q is not configured", ErrInvalidAgent, name)
+		}
+		if _, duplicate := seenRequired[name]; duplicate {
+			return nil, fmt.Errorf("%w: required tool %q is listed more than once", ErrInvalidAgent, name)
+		}
+		seenRequired[name] = struct{}{}
+	}
+	if len(config.RequiredTools) > 0 {
+		config.Instructions += "\n\nTool policy: you must call each required tool at least once before answering: " + strings.Join(config.RequiredTools, ", ") + ". If you have not called them yet, call the missing tools now instead of answering."
+	}
+	if len(config.ToolSequence) >= int(config.MaxSteps) {
+		return nil, fmt.Errorf("%w: tool sequence must leave at least one model step", ErrInvalidAgent)
+	}
+	for index, step := range config.ToolSequence {
+		if _, ok := tools[step.Tool]; !ok {
+			return nil, fmt.Errorf("%w: tool sequence step %d references unknown tool %q", ErrInvalidAgent, index, step.Tool)
+		}
+		if !json.Valid(step.Arguments) {
+			return nil, fmt.Errorf("%w: tool sequence step %d has invalid JSON arguments", ErrInvalidAgent, index)
+		}
+		var args map[string]any
+		if err := json.Unmarshal(step.Arguments, &args); err != nil || args == nil {
+			return nil, fmt.Errorf("%w: tool sequence step %d arguments must be a JSON object", ErrInvalidAgent, index)
+		}
 	}
 	return &Agent{config: config, tools: tools}, nil
 }
@@ -373,6 +411,32 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		result.Usage = checkpoint.Usage
 		initialSteps = checkpoint.Steps
 	}
+	requiredToolsCalled := make(map[string]bool, len(a.config.RequiredTools))
+	if checkpoint != nil {
+		for _, event := range checkpoint.Events {
+			if event.Type == "tool.completed" {
+				requiredToolsCalled[event.Tool] = true
+			}
+		}
+	}
+	if checkpoint != nil && checkpoint.ToolSequenceProgress > uint32(len(a.config.ToolSequence)) {
+		return a.fail(result, onEvent, errors.New("run checkpoint tool-sequence progress exceeds the configured plan"))
+	}
+	markRequiredTools := func(calls []providers.ToolCall) {
+		for _, call := range calls {
+			requiredToolsCalled[call.Name] = true
+		}
+	}
+	missingRequiredTools := func() []string {
+		missing := make([]string, 0, len(a.config.RequiredTools))
+		for _, name := range a.config.RequiredTools {
+			if !requiredToolsCalled[name] {
+				missing = append(missing, name)
+			}
+		}
+		return missing
+	}
+	noProgressRetries := 0
 	if initialSteps >= a.config.MaxSteps && (checkpoint == nil || len(checkpoint.PendingToolCalls) == 0) {
 		return a.fail(result, onEvent, fmt.Errorf("run step budget exhausted: used %d, maximum is %d", initialSteps, a.config.MaxSteps))
 	}
@@ -412,20 +476,89 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		}
 	}
 	providerTools := make([]providers.Tool, len(a.config.Tools))
-	for i, tool := range a.config.Tools {
-		providerTools[i] = providers.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema}
+	plannedTools := make(map[string]struct{}, len(a.config.ToolSequence))
+	for _, step := range a.config.ToolSequence {
+		plannedTools[step.Tool] = struct{}{}
+	}
+	providerTools = providerTools[:0]
+	for _, tool := range a.config.Tools {
+		if _, planned := plannedTools[tool.Name]; planned {
+			continue
+		}
+		providerTools = append(providerTools, providers.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})
 	}
 	if checkpoint != nil && len(checkpoint.PendingToolCalls) > 0 {
 		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, checkpoint.PendingToolCalls, onEvent, checkpoint)
 		if err != nil {
 			return a.fail(result, onEvent, err)
 		}
+		markRequiredTools(checkpoint.PendingToolCalls)
 		messages = append(messages, toolMessages...)
 		checkpoint.Messages = append([]providers.Message(nil), messages...)
 		checkpoint.PendingToolCalls = nil
 		checkpoint.CompletedToolMessages = nil
 		if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
 			return a.fail(result, onEvent, fmt.Errorf("persist resumed tool results: %w", err))
+		}
+	}
+	sequenceProgress := uint32(0)
+	var sequenceOutputs []json.RawMessage
+	if checkpoint != nil {
+		sequenceProgress = checkpoint.ToolSequenceProgress
+		sequenceOutputs = append(sequenceOutputs, checkpoint.ToolSequenceOutputs...)
+		if len(sequenceOutputs) != int(sequenceProgress) {
+			return a.fail(result, onEvent, errors.New("run checkpoint has inconsistent tool-sequence results"))
+		}
+	}
+	if sequenceProgress < uint32(len(a.config.ToolSequence)) && outputBudgetRemaining == 0 {
+		return a.fail(result, onEvent, errors.New("run output-token budget exhausted before tool sequence completed"))
+	}
+	for sequenceProgress < uint32(len(a.config.ToolSequence)) {
+		index := sequenceProgress
+		planStep := a.config.ToolSequence[index]
+		arguments, err := resolveToolSequenceArguments(planStep.Arguments, input, sequenceOutputs)
+		if err != nil {
+			return a.fail(result, onEvent, fmt.Errorf("resolve tool sequence step %d arguments: %w", index, err))
+		}
+		callID := fmt.Sprintf("tel-sequence-%d", index)
+		call := providers.ToolCall{ID: callID, Name: planStep.Tool, Arguments: arguments}
+		alreadyCompleted := false
+		if checkpoint != nil {
+			_, alreadyCompleted = checkpoint.CompletedToolMessages[callID]
+		}
+		if !alreadyCompleted {
+			if result.Steps >= a.config.MaxSteps {
+				return a.fail(result, onEvent, fmt.Errorf("tool sequence exhausted the step budget: used %d, maximum %d", result.Steps, a.config.MaxSteps))
+			}
+			if err := budgeted.ConsumeStep(); err != nil {
+				return a.fail(result, onEvent, err)
+			}
+			if control, ok := budgeted.Context().Value(runControlKey{}).(*runControl); ok {
+				if err := control.consumeStep(); err != nil {
+					return a.fail(result, onEvent, err)
+				}
+			}
+		}
+		result.Steps++
+		messages = append(messages, providers.Message{Role: "assistant", ToolCalls: []providers.ToolCall{call}})
+		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, []providers.ToolCall{call}, onEvent, checkpoint)
+		if err != nil {
+			return a.fail(result, onEvent, fmt.Errorf("execute tool sequence step %d: %w", index, err))
+		}
+		messages = append(messages, toolMessages...)
+		output := json.RawMessage(toolMessages[0].Content)
+		sequenceOutputs = append(sequenceOutputs, output)
+		markRequiredTools([]providers.ToolCall{call})
+		sequenceProgress++
+		if checkpoint != nil {
+			checkpoint.Steps = result.Steps
+			checkpoint.Messages = append([]providers.Message(nil), messages...)
+			checkpoint.ToolSequenceProgress = sequenceProgress
+			checkpoint.ToolSequenceOutputs = append([]json.RawMessage(nil), sequenceOutputs...)
+			delete(checkpoint.CompletedToolMessages, callID)
+			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+				return a.fail(result, onEvent, fmt.Errorf("persist tool sequence progress: %w", err))
+			}
 		}
 	}
 
@@ -441,7 +574,9 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 				return a.fail(result, onEvent, err)
 			}
 		}
-		result.Steps = initialSteps + budgeted.Steps()
+		if steps := initialSteps + budgeted.Steps(); steps > result.Steps {
+			result.Steps = steps
+		}
 		if onEvent != nil {
 			onEvent(Event{RunID: runID, Type: "step.started", Step: result.Steps})
 		}
@@ -464,7 +599,16 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			OutputSchema: a.config.OutputSchema, MaxOutputTokens: requestTokenBudget,
 			Temperature: a.config.Temperature,
 		}
-		response, err := a.generate(budgeted.Context(), request, onEvent, runID)
+		pendingRequired := missingRequiredTools()
+		generateEvents := onEvent
+		if len(pendingRequired) > 0 && onEvent != nil {
+			generateEvents = func(event Event) {
+				if event.Type != "text.delta" {
+					onEvent(event)
+				}
+			}
+		}
+		response, err := a.generate(budgeted.Context(), request, generateEvents, runID)
 		if err != nil {
 			return a.fail(result, onEvent, err)
 		}
@@ -487,6 +631,29 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		}
 		result.StopReason = response.StopReason
 		if len(response.ToolCalls) == 0 {
+			missing := missingRequiredTools()
+			if len(missing) > 0 {
+				for _, name := range missing {
+					if onEvent != nil {
+						onEvent(Event{RunID: runID, Type: "tool.required", Step: result.Steps, Tool: name, Error: "required tool was not called before the agent tried to answer"})
+					}
+				}
+				messages = append(messages,
+					providers.Message{Role: "assistant", Content: response.Text},
+					providers.Message{Role: "user", Content: "Do not answer yet. You must call each required tool at least once before answering. Still required: " + strings.Join(missing, ", ") + ". Call them now."},
+				)
+				if checkpoint != nil {
+					checkpoint.Messages = append([]providers.Message(nil), messages...)
+					if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+						return a.fail(result, onEvent, fmt.Errorf("persist required-tool retry: %w", err))
+					}
+				}
+				noProgressRetries++
+				if noProgressRetries > 1 || result.Steps >= a.config.MaxSteps {
+					return a.fail(result, onEvent, fmt.Errorf("required tools remain missing after %d response(s) without progress: %s; used %d, maximum %d", noProgressRetries, strings.Join(missing, ", "), result.Steps, a.config.MaxSteps))
+				}
+				continue
+			}
 			if len(a.config.OutputSchema) > 0 && !json.Valid([]byte(response.Text)) {
 				return a.fail(result, onEvent, errors.New("provider returned invalid structured JSON"))
 			}
@@ -496,6 +663,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			}
 			return result, nil
 		}
+		missingBeforeCalls := missingRequiredTools()
 		messages = append(messages, providers.Message{Role: "assistant", Content: response.Text, ToolCalls: response.ToolCalls})
 		if checkpoint != nil {
 			checkpoint.Steps = result.Steps
@@ -511,6 +679,14 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		if err != nil {
 			return a.fail(result, onEvent, err)
 		}
+		markRequiredTools(response.ToolCalls)
+		missingAfterCalls := missingRequiredTools()
+		madeRequiredProgress := len(missingAfterCalls) < len(missingBeforeCalls)
+		if madeRequiredProgress {
+			noProgressRetries = 0
+		} else if len(missingAfterCalls) > 0 {
+			noProgressRetries++
+		}
 		messages = append(messages, toolMessages...)
 		if checkpoint != nil {
 			checkpoint.Messages = append([]providers.Message(nil), messages...)
@@ -519,6 +695,9 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
 				return a.fail(result, onEvent, fmt.Errorf("persist completed tools: %w", err))
 			}
+		}
+		if len(missingAfterCalls) > 0 && noProgressRetries > 1 {
+			return a.fail(result, onEvent, fmt.Errorf("required tools remain missing after %d response(s) without progress: %s; used %d, maximum %d", noProgressRetries, strings.Join(missingAfterCalls, ", "), result.Steps, a.config.MaxSteps))
 		}
 	}
 }
@@ -752,16 +931,19 @@ func (a *Agent) fingerprint() string {
 		})
 	}
 	value, _ := json.Marshal(struct {
-		Model        string            `json:"model"`
-		Provider     string            `json:"provider"`
-		Instructions string            `json:"instructions"`
-		OutputSchema json.RawMessage   `json:"output_schema,omitempty"`
-		Tools        []fingerprintTool `json:"tools"`
-		Temperature  *float64          `json:"temperature,omitempty"`
-		Streaming    bool              `json:"streaming"`
+		Model         string             `json:"model"`
+		Provider      string             `json:"provider"`
+		Instructions  string             `json:"instructions"`
+		OutputSchema  json.RawMessage    `json:"output_schema,omitempty"`
+		Tools         []fingerprintTool  `json:"tools"`
+		RequiredTools []string           `json:"required_tools,omitempty"`
+		ToolSequence  []ToolSequenceStep `json:"tool_sequence,omitempty"`
+		Temperature   *float64           `json:"temperature,omitempty"`
+		Streaming     bool               `json:"streaming"`
 	}{
 		Model: a.config.Model, Provider: a.config.Provider.Name(), Instructions: a.config.Instructions,
-		OutputSchema: a.config.OutputSchema, Tools: tools, Temperature: a.config.Temperature,
+		OutputSchema: a.config.OutputSchema, Tools: tools, RequiredTools: a.config.RequiredTools,
+		ToolSequence: a.config.ToolSequence, Temperature: a.config.Temperature,
 		Streaming: a.config.Stream,
 	})
 	sum := sha256.Sum256(value)

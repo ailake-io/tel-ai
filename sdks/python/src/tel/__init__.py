@@ -893,6 +893,8 @@ class Agent:
         model: str,
         instructions: str,
         tools: list[Tool] | None = None,
+        required_tools: list[str] | None = None,
+        tool_sequence: list[dict[str, Any]] | None = None,
         output_schema: type[BaseModel] | dict[str, Any] | None = None,
         provider: Provider | None = None,
         max_steps: int = 5,
@@ -914,6 +916,12 @@ class Agent:
         self.skills = skills or []
         self.instructions = instructions
         self.tools = list(tools or [])
+        self.required_tools = list(required_tools or [])
+        if any(not isinstance(step, dict) for step in (tool_sequence or [])):
+            raise ValueError("tool_sequence must be a list of tool/arguments objects")
+        self.tool_sequence = [dict(step) for step in (tool_sequence or [])]
+        if any(not isinstance(name, str) or not name.strip() for name in self.required_tools) or len(set(self.required_tools)) != len(self.required_tools):
+            raise ValueError("required_tools must contain unique, non-empty tool names")
         if self.skills:
             skill_map = {skill.name: skill for skill in self.skills}
             skill_input = create_model(
@@ -933,6 +941,17 @@ class Agent:
             ))
             catalog = "\n".join(f"- {skill.name}: {skill.description}" for skill in self.skills)
             self.instructions += f"\n\nAvailable skills (activate only when relevant using activate_skill):\n{catalog}"
+        available_tools = {item.name for item in self.tools}
+        missing_required = set(self.required_tools) - available_tools
+        if missing_required:
+            raise ValueError(f"required_tools are not configured: {', '.join(sorted(missing_required))}")
+        if len(self.tool_sequence) >= max_steps:
+            raise ValueError("tool_sequence must leave at least one model step")
+        for index, step in enumerate(self.tool_sequence):
+            if not isinstance(step.get("tool"), str) or step["tool"] not in available_tools:
+                raise ValueError(f"tool_sequence step {index} references an unconfigured tool")
+            if not isinstance(step.get("arguments"), dict):
+                raise ValueError(f"tool_sequence step {index} arguments must be an object")
         self.output_schema = output_schema
         self.provider = provider or Provider()
         self.max_steps = max_steps
@@ -1060,6 +1079,8 @@ class Agent:
                 ],
             },
             "tools": wire_tools,
+            "required_tools": self.required_tools,
+            "tool_sequence": self.tool_sequence,
         }
         if schema is not None:
             request["output_schema"] = schema

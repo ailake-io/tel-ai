@@ -108,7 +108,8 @@ func TestEvalRunsDatasetWithMockTool(t *testing.T) {
 			"input_schema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string"}}, "required": []string{"query"}},
 			"mock_output":  map[string]string{"value": "fixture"},
 		}},
-		"cases": []any{map[string]string{"id": "uses-lookup", "input": "Find x", "expected": "found", "match": "exact"}},
+		"tool_sequence": []any{map[string]any{"tool": "lookup", "arguments": map[string]string{"query": "x"}}},
+		"cases":         []any{map[string]any{"id": "uses-lookup", "input": "Find x", "expected": "found", "match": "exact", "expected_tool_calls": []string{"lookup"}}},
 	}
 	path := filepath.Join(t.TempDir(), "eval.json")
 	encoded, err := json.Marshal(dataset)
@@ -145,8 +146,19 @@ func TestEvalRunsDatasetWithMockTool(t *testing.T) {
 	if err := json.Unmarshal(output, &report); err != nil {
 		t.Fatalf("decode report %q: %v", output, err)
 	}
-	if report.Total != 1 || report.Passed != 1 || report.Cases[0].Output != "found" {
+	if report.Total != 1 || report.Passed != 1 || report.Cases[0].Output != "found" || !sameToolCallSequence([]string{"lookup"}, report.Cases[0].ToolCalls) {
 		t.Fatalf("report=%+v", report)
+	}
+}
+
+func TestSameToolCallSequenceChecksOrderAndRepetition(t *testing.T) {
+	if !sameToolCallSequence([]string{"lookup", "lookup", "verify"}, []string{"lookup", "lookup", "verify"}) {
+		t.Fatal("identical tool call sequence should match")
+	}
+	for _, actual := range [][]string{{"lookup", "verify", "lookup"}, {"lookup", "verify"}, {"lookup", "lookup", "lookup"}} {
+		if sameToolCallSequence([]string{"lookup", "lookup", "verify"}, actual) {
+			t.Fatalf("sequence %v unexpectedly matched", actual)
+		}
 	}
 }
 

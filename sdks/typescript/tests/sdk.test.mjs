@@ -51,6 +51,20 @@ test('Agent validates positive runtime limits', () => {
   assert.equal(withFallback.fallbacks?.[0].model, 'openrouter/model-id');
 });
 
+test('Agent validates required tools against configured tools', () => {
+  const lookup = tool({ name: 'lookup', description: 'Lookup.', input: z.object({}), execute: () => ({}) });
+  assert.throws(() => new Agent({ model: 'm', instructions: 'i', requiredTools: ['missing'] }), /not configured/);
+  assert.throws(() => new Agent({ model: 'm', instructions: 'i', tools: [lookup], requiredTools: ['lookup', 'lookup'] }), /unique/);
+  assert.doesNotThrow(() => new Agent({ model: 'm', instructions: 'i', tools: [lookup], requiredTools: ['lookup'] }));
+});
+
+test('Agent validates deterministic tool sequences', () => {
+  const lookup = tool({ name: 'lookup', description: 'Lookup.', input: z.object({ query: z.string() }), execute: () => ({}) });
+  assert.throws(() => new Agent({ model: 'm', instructions: 'i', toolSequence: [{ tool: 'lookup', arguments: {} }] }), /unconfigured/);
+  assert.throws(() => new Agent({ model: 'm', instructions: 'i', tools: [lookup], maxSteps: 1, toolSequence: [{ tool: 'lookup', arguments: {} }] }), /leave at least one/);
+  assert.doesNotThrow(() => new Agent({ model: 'm', instructions: 'i', tools: [lookup], toolSequence: [{ tool: 'lookup', arguments: { query: { $ref: 'input' } } }] }));
+});
+
 test('project conversation tools let agents exchange direct messages', async () => {
   const room = new InMemoryProjectConversation();
   const workerTools = projectConversationTools(room, 'worker');

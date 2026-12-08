@@ -44,6 +44,178 @@ func (p *scriptedProvider) requestSnapshot() []providers.Request {
 	return append([]providers.Request(nil), p.requests...)
 }
 
+func TestRequiredToolsEnforcesCallsBeforeAnswer(t *testing.T) {
+	provider := &scriptedProvider{
+		caps: providers.Capabilities{ToolCalling: true},
+		responses: []providers.Response{
+			{Text: "premature answer", Usage: providers.Usage{OutputTokens: 2}},
+			{ToolCalls: []providers.ToolCall{{ID: "lookup-1", Name: "lookup", Arguments: json.RawMessage(`{}`)}}, Usage: providers.Usage{OutputTokens: 2}},
+			{Text: "verified answer", Usage: providers.Usage{OutputTokens: 2}},
+		},
+	}
+	called := 0
+	agent, err := NewAgent(AgentConfig{
+		Model: "test", Provider: provider, MaxSteps: 3, MaxOutputTokens: 20,
+		Timeout: time.Second, RequiredTools: []string{"lookup"},
+		Tools: []Tool{{Name: "lookup", Execute: func(context.Context, json.RawMessage) (json.RawMessage, error) {
+			called++
+			return json.RawMessage(`{"ok":true}`), nil
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawRequiredEvent bool
+	result, err := agent.Run(context.Background(), "check this", func(event Event) {
+		if event.Type == "tool.required" && event.Tool == "lookup" {
+			sawRequiredEvent = true
+		}
+	})
+	if err != nil || result.Output != "verified answer" || called != 1 || !sawRequiredEvent || result.Steps != 3 {
+		t.Fatalf("result=%+v calls=%d requiredEvent=%t err=%v", result, called, sawRequiredEvent, err)
+	}
+}
+
+func TestRequiredToolsValidateConfiguredUniqueNames(t *testing.T) {
+	provider := &scriptedProvider{caps: providers.Capabilities{ToolCalling: true}}
+	base := AgentConfig{Model: "test", Provider: provider, MaxSteps: 2, MaxOutputTokens: 10, Timeout: time.Second,
+		Tools: []Tool{{Name: "lookup", Execute: func(context.Context, json.RawMessage) (json.RawMessage, error) { return nil, nil }}}}
+	base.RequiredTools = []string{"missing"}
+	if _, err := NewAgent(base); err == nil {
+		t.Fatal("expected missing required tool to be rejected")
+	}
+	base.RequiredTools = []string{"lookup", "lookup"}
+	if _, err := NewAgent(base); err == nil {
+		t.Fatal("expected duplicate required tool to be rejected")
+	}
+}
+
+func TestRequiredToolsStopAfterRepeatedNoProgress(t *testing.T) {
+	provider := &scriptedProvider{
+		caps: providers.Capabilities{ToolCalling: true},
+		responses: []providers.Response{
+			{Text: "try one", Usage: providers.Usage{OutputTokens: 1}},
+			{Text: "try two", Usage: providers.Usage{OutputTokens: 1}},
+		},
+	}
+	agent, err := NewAgent(AgentConfig{
+		Model: "test", Provider: provider, MaxSteps: 8, MaxOutputTokens: 20,
+		Timeout: time.Second, RequiredTools: []string{"lookup"},
+		Tools: []Tool{{Name: "lookup", Execute: func(context.Context, json.RawMessage) (json.RawMessage, error) { return json.RawMessage(`null`), nil }}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := agent.Run(context.Background(), "check", nil)
+	if err == nil || !strings.Contains(err.Error(), "after 2 response(s) without progress") || result.Steps != 2 || len(provider.requestSnapshot()) != 2 {
+		t.Fatalf("result=%+v requests=%d err=%v", result, len(provider.requestSnapshot()), err)
+	}
+}
+
+func TestDeterministicToolSequenceResolvesInputAndPriorOutput(t *testing.T) {
+	provider := &scriptedProvider{
+		caps:      providers.Capabilities{ToolCalling: true},
+		responses: []providers.Response{{Text: "summary", Usage: providers.Usage{OutputTokens: 1}}},
+	}
+	var searchQuery, verifierInput string
+	agent, err := NewAgent(AgentConfig{
+		Model: "test", Provider: provider, MaxSteps: 4, MaxOutputTokens: 20, Timeout: time.Second,
+		Tools: []Tool{
+			{Name: "search", Execute: func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
+				var input struct {
+					Query string `json:"query"`
+				}
+				if err := json.Unmarshal(args, &input); err != nil {
+					return nil, err
+				}
+				searchQuery = input.Query
+				return json.RawMessage(`{"documents":["doc A","doc B"]}`), nil
+			}},
+			{Name: "verify", Execute: func(_ context.Context, args json.RawMessage) (json.RawMessage, error) {
+				var input struct {
+					Evidence string `json:"evidence"`
+				}
+				if err := json.Unmarshal(args, &input); err != nil {
+					return nil, err
+				}
+				verifierInput = input.Evidence
+				return json.RawMessage(`{"verified":true}`), nil
+			}},
+		},
+		ToolSequence: []ToolSequenceStep{
+			{Tool: "search", Arguments: json.RawMessage(`{"query":{"$ref":"input"}}`)},
+			{Tool: "verify", Arguments: json.RawMessage(`{"evidence":{"$ref":"steps.0.output_text"}}`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completed []string
+	result, err := agent.Run(context.Background(), "find retention policy", func(event Event) {
+		if event.Type == "tool.completed" {
+			completed = append(completed, event.Tool)
+		}
+	})
+	requests := provider.requestSnapshot()
+	if err != nil || result.Output != "summary" || result.Steps != 3 || searchQuery != "find retention policy" || !strings.Contains(verifierInput, `"documents":["doc A","doc B"]`) || !sameStrings(completed, []string{"search", "verify"}) || len(requests) != 1 || len(requests[0].Tools) != 0 {
+		t.Fatalf("result=%+v query=%q verifierInput=%q completed=%v err=%v", result, searchQuery, verifierInput, completed, err)
+	}
+}
+
+func TestDeterministicToolSequenceCheckpointDoesNotRepeatCompletedCalls(t *testing.T) {
+	provider := &scriptedProvider{caps: providers.Capabilities{ToolCalling: true}}
+	checkpointStore, err := NewFileCheckpointStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	agent, err := NewAgent(AgentConfig{
+		Model: "test", Provider: provider, MaxSteps: 4, MaxOutputTokens: 20, Timeout: time.Second,
+		CheckpointStore: checkpointStore,
+		Tools: []Tool{{Name: "lookup", Execute: func(context.Context, json.RawMessage) (json.RawMessage, error) {
+			calls++
+			return json.RawMessage(`{"found":true}`), nil
+		}}},
+		ToolSequence: []ToolSequenceStep{{Tool: "lookup", Arguments: json.RawMessage(`{}`)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	partial, err := agent.Run(context.Background(), "lookup", nil)
+	if err == nil || calls != 1 || partial.Steps != 2 {
+		t.Fatalf("expected planned tool then provider failure; result=%+v calls=%d err=%v", partial, calls, err)
+	}
+	provider.mu.Lock()
+	provider.responses = append(provider.responses, providers.Response{Text: "done", Usage: providers.Usage{OutputTokens: 1}})
+	provider.mu.Unlock()
+	result, err := agent.Resume(context.Background(), partial.RunID, nil)
+	if err != nil || result.Output != "done" || calls != 1 || result.Steps != 2 {
+		t.Fatalf("resume repeated or lost sequence work: result=%+v calls=%d err=%v", result, calls, err)
+	}
+}
+
+func sameStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSharedStepBudgetErrorReportsUsage(t *testing.T) {
+	control := &runControl{maxSteps: 1}
+	if err := control.consumeStep(); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.consumeStep(); err == nil || err.Error() != "shared agent step budget exhausted: used 1, maximum is 1" {
+		t.Fatalf("unexpected shared budget error: %v", err)
+	}
+}
+
 func TestAgentToolLoopAndPersistedTrace(t *testing.T) {
 	provider := &scriptedProvider{
 		caps: providers.Capabilities{ToolCalling: true},

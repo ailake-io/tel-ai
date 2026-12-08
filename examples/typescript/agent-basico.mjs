@@ -16,6 +16,7 @@ const agent = new Agent({
   model,
   instructions: 'Você deve chamar consultar_clima antes de responder. Não invente temperaturas; use a resposta da ferramenta.',
   tools: [consultarClima],
+  requiredTools: ['consultar_clima'],
   provider: Provider.openAICompatible({
     baseURL,
     name: process.env.TEL_PROVIDER ?? 'ollama',
@@ -23,7 +24,7 @@ const agent = new Agent({
   }),
   maxSteps: 4,
   maxOutputTokens: 256,
-  timeout: 45,
+  timeout: Number(process.env.TEL_TIMEOUT_SECONDS ?? 45),
   stream: true,
   maxRetries: 2,
 });

@@ -37,6 +37,8 @@ type stdioRunRequest struct {
 	RetryMaxMillis     uint32                    `json:"retry_max_millis,omitempty"`
 	Stream             bool                      `json:"stream"`
 	OutputSchema       json.RawMessage           `json:"output_schema,omitempty"`
+	RequiredTools      []string                  `json:"required_tools,omitempty"`
+	ToolSequence       []tel.ToolSequenceStep    `json:"tool_sequence,omitempty"`
 	History            []tel.ConversationMessage `json:"history,omitempty"`
 	Provider           stdioProviderConfig       `json:"provider"`
 	Tools              []stdioTool               `json:"tools,omitempty"`
@@ -158,6 +160,7 @@ func runStdio() error {
 	}
 	agent, err := tel.NewAgent(tel.AgentConfig{
 		Name: request.Name, Model: request.Model, Provider: provider, Instructions: request.Instructions, Tools: tools,
+		RequiredTools: request.RequiredTools, ToolSequence: request.ToolSequence,
 		OutputSchema: request.OutputSchema, MaxSteps: request.MaxSteps,
 		MaxOutputTokens: request.MaxOutputTokens, Timeout: time.Duration(request.TimeoutMillis) * time.Millisecond,
 		MaxParallelTools: request.MaxParallelTools, MaxDelegationDepth: request.MaxDelegationDepth,
