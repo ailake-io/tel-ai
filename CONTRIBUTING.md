@@ -14,11 +14,14 @@ Antes de abrir um pull request, rode as mesmas verificações do CI:
 ```sh
 go test -race ./...
 go vet ./...
+go mod tidy -diff
+go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install -e ./sdks/python
 python -m unittest discover -s sdks/python/tests -v
-cd sdks/typescript && npm ci && npm test
+pip install ruff==0.15.1 && ruff check --config sdks/python/pyproject.toml sdks/python scripts
+cd sdks/typescript && npm ci && npx tsc --noEmit -p . && npm test
 ```
 
 O CI executa testes em Go, Python e TypeScript e valida o empacotamento dos SDKs. Falhas precisam ser resolvidas antes de promover `develop` para `main`.
