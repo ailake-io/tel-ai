@@ -246,7 +246,7 @@ func encodeAnthropicRequest(request Request, streaming bool) ([]byte, error) {
 		}
 	}
 	for _, tool := range request.Tools {
-		body.Tools = append(body.Tools, anthropicTool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})
+		body.Tools = append(body.Tools, anthropicTool(tool))
 	}
 	if len(request.OutputSchema) > 0 {
 		body.OutputConfig = &anthropicOutputConfig{Format: anthropicOutputFormat{Type: "json_schema", Schema: request.OutputSchema}}
