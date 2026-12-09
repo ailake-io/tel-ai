@@ -1,7 +1,9 @@
 package tel
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -239,4 +241,62 @@ func validCheckpointFingerprint(value string) bool {
 	}
 	_, err := hex.DecodeString(value)
 	return err == nil
+}
+
+func (a *Agent) saveCheckpoint(ctx context.Context, checkpoint *RunCheckpoint) error {
+	if checkpoint == nil || a.config.CheckpointStore == nil {
+		return nil
+	}
+	if checkpoint.mu == nil {
+		checkpoint.mu = &sync.Mutex{}
+	}
+	checkpoint.mu.Lock()
+	defer checkpoint.mu.Unlock()
+	if control, ok := ctx.Value(runControlKey{}).(*runControl); ok {
+		checkpoint.ControlSteps, checkpoint.ControlInputTokens, checkpoint.ControlOutputTokens = control.totals()
+	}
+	if err := a.config.CheckpointStore.Save(*checkpoint); err != nil {
+		return err
+	}
+	checkpoint.persisted = true
+	return nil
+}
+
+func (a *Agent) fingerprint() string {
+	type fingerprintTool struct {
+		Name        string            `json:"name"`
+		Description string            `json:"description"`
+		InputSchema json.RawMessage   `json:"input_schema,omitempty"`
+		SandboxHash string            `json:"sandbox_hash,omitempty"`
+		Sandbox     WASMSandboxConfig `json:"sandbox,omitempty"`
+		Delegates   bool              `json:"delegates,omitempty"`
+		Approval    bool              `json:"requires_approval,omitempty"`
+	}
+	tools := make([]fingerprintTool, 0, len(a.config.Tools))
+	for _, tool := range a.config.Tools {
+		tools = append(tools, fingerprintTool{
+			Name: tool.Name, Description: tool.Description,
+			InputSchema: tool.InputSchema, Sandbox: tool.SandboxConfig, Delegates: tool.Delegates,
+			Approval:    tool.RequiresApproval,
+			SandboxHash: wasmModuleFingerprint(tool.SandboxModule),
+		})
+	}
+	value, _ := json.Marshal(struct {
+		Model         string             `json:"model"`
+		Provider      string             `json:"provider"`
+		Instructions  string             `json:"instructions"`
+		OutputSchema  json.RawMessage    `json:"output_schema,omitempty"`
+		Tools         []fingerprintTool  `json:"tools"`
+		RequiredTools []string           `json:"required_tools,omitempty"`
+		ToolSequence  []ToolSequenceStep `json:"tool_sequence,omitempty"`
+		Temperature   *float64           `json:"temperature,omitempty"`
+		Streaming     bool               `json:"streaming"`
+	}{
+		Model: a.config.Model, Provider: a.config.Provider.Name(), Instructions: a.config.Instructions,
+		OutputSchema: a.config.OutputSchema, Tools: tools, RequiredTools: a.config.RequiredTools,
+		ToolSequence: a.config.ToolSequence, Temperature: a.config.Temperature,
+		Streaming: a.config.Stream,
+	})
+	sum := sha256.Sum256(value)
+	return hex.EncodeToString(sum[:])
 }
