@@ -1,6 +1,6 @@
 # Aprovação durável de tools em agentes
 
-Status: proposta (2026-12-09). Abordagem B escolhida, sem prazo por padrão e com `approval_timeout` opcional.
+Status: aprovado (2026-12-09). Abordagem B escolhida, sem prazo por padrão e com `approval_timeout` opcional.
 
 ## Intenção
 
@@ -109,9 +109,9 @@ O objetivo é que, **quando a aplicação quiser**, uma chamada de tool fique pe
 ## Decisões minhas (revisar)
 
 - **Subagentes (pedido do usuário: entra nesta versão, junto com o resto):** a pausa de um filho sobe para o pai.
-  - O run do filho usa um ID determinístico: `<parent_run_id>/<call_id>` (aninhado em vários níveis vira `a/c1/c2`). O filho usa o mesmo checkpoint store do pai.
+  - O run do filho usa um ID determinístico, derivado do run do pai e do `call_id` (primeiros 32 hex de `sha256(parent_run_id + ":" + call_id)`, porque run IDs precisam ser 32 hex). O filho usa o mesmo checkpoint store do pai.
   - Se o filho termina com `awaiting_approval`, a chamada de tool que delegou fica pendente no pai. O pai termina o passo atual e também retorna `awaiting_approval`.
-  - O `pending_approvals` do pai lista as pendências das folhas, cada uma com `run_id` (o run que tem a tool de fato, ex.: `a/c1`) e `call_id`. Aprovar ou negar sempre usa esse `run_id`. Não tem decisão no nível do pai.
+  - O `pending_approvals` do pai lista as pendências das folhas, cada uma com `run_id` (o run que tem a tool de fato) e `call_id`. Aprovar ou negar sempre usa esse `run_id`. Não tem decisão no nível do pai.
   - Ao retomar o pai, a chamada delegada pendente não roda o subagente de novo. Ela chama `Resume` no run do filho. Se o filho terminar, a saída dele vira o resultado da tool no pai. Se o filho ainda estiver esperando, o pai volta para `awaiting_approval` sem chamar o modelo.
   - Orçamento: passos e tokens do filho continuam contando no orçamento do pai, inclusive entre pausas.
   - SDKs: subagentes Python e TS rodam o filho pelo SDK. O SDK passa o ID determinístico ao filho e, se ele pausar, responde `tool.result` com `"pending": true` e `child_run_id`. A retomada segue a mesma regra.
