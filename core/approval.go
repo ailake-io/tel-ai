@@ -139,3 +139,7 @@ func toolError(message string) json.RawMessage {
 	encoded, _ := json.Marshal(map[string]string{"error": message})
 	return encoded
 }
+
+// ChildRunIDFromContext returns the run ID a delegated tool must give its
+// child run, or "" outside delegated tools.
+func ChildRunIDFromContext(ctx context.Context) string { return contextRunID(ctx) }

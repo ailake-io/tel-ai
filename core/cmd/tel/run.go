@@ -26,6 +26,8 @@ type stdioRunRequest struct {
 	Input              string                    `json:"input"`
 	ThreadID           string                    `json:"thread_id,omitempty"`
 	ResumeRunID        string                    `json:"resume_run_id,omitempty"`
+	RunID              string                    `json:"run_id,omitempty"`
+	ApprovalTimeoutMs  uint64                    `json:"approval_timeout_millis,omitempty"`
 	MaxSteps           uint32                    `json:"max_steps"`
 	MaxOutputTokens    uint32                    `json:"max_output_tokens"`
 	TimeoutMillis      uint32                    `json:"timeout_millis"`
@@ -84,6 +86,10 @@ type stdioToolResult struct {
 	Steps     uint32          `json:"steps,omitempty"`
 	Usage     providers.Usage `json:"usage,omitempty"`
 	Approved  bool            `json:"approved,omitempty"`
+	// Pending pauses the call for a durable human decision. Delegated runs
+	// that paused report their leaf approvals in PendingApprovals.
+	Pending          bool                  `json:"pending,omitempty"`
+	PendingApprovals []tel.PendingApproval `json:"pending_approvals,omitempty"`
 }
 
 type stdioSession struct {
@@ -170,12 +176,24 @@ func runStdio() error {
 			MaxBackoff:     time.Duration(request.RetryMaxMillis) * time.Millisecond,
 		},
 		Stream: request.Stream, TraceStore: traceStore, CheckpointStore: checkpointStore,
-		ApproveTool: func(context.Context, tel.Tool, json.RawMessage) (bool, error) { return true, nil },
+		ApproveTool:     func(context.Context, tel.Tool, json.RawMessage) (bool, error) { return true, nil },
+		ApprovalTimeout: time.Duration(request.ApprovalTimeoutMs) * time.Millisecond,
 	})
 	if err != nil {
 		return err
 	}
 	ctx := tel.WithDelegationDepth(context.Background(), request.DelegationDepth)
+	if request.RunID != "" && request.ResumeRunID == "" {
+		// A delegated child run: resume it when it paused before, else start it
+		// under the ID its parent derived.
+		if _, loadErr := checkpointStore.Load(request.RunID); loadErr == nil {
+			request.ResumeRunID = request.RunID
+		} else if !errors.Is(loadErr, os.ErrNotExist) && !errors.Is(loadErr, sql.ErrNoRows) {
+			return fmt.Errorf("load run checkpoint: %w", loadErr)
+		} else {
+			ctx = tel.WithRunID(ctx, request.RunID)
+		}
+	}
 	onEvent := func(event tel.Event) {
 		_ = session.send(event)
 	}
@@ -205,6 +223,7 @@ func runStdio() error {
 	return session.send(map[string]any{
 		"type": "result", "run_id": result.RunID, "output": result.Output, "steps": result.Steps,
 		"usage": result.Usage, "stop_reason": result.StopReason,
+		"partial": result.Partial, "pending_approvals": result.PendingApprovals,
 	})
 }
 
@@ -276,7 +295,8 @@ func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments js
 	s.pendingMu.Unlock()
 	if err := s.send(map[string]any{
 		"type": "tool.call", "call_id": callID, "tool": name, "arguments": arguments,
-		"requires_approval":       requiresApproval,
+		"requires_approval":       requiresApproval && !tel.ToolPreApproved(ctx),
+		"child_run_id":            tel.ChildRunIDFromContext(ctx),
 		"delegation_depth":        tel.DelegationDepth(ctx),
 		"max_delegation_depth":    func() uint32 { depth, _ := tel.DelegationLimit(ctx); return depth }(),
 		"remaining_steps":         func() uint32 { steps, _, _ := tel.RemainingAgentBudget(ctx); return steps }(),
@@ -301,7 +321,15 @@ func (s *stdioSession) invokeTool(ctx context.Context, name string, arguments js
 		if message.Type != "tool.result" || message.CallID != callID {
 			return nil, fmt.Errorf("expected result for tool call %q", callID)
 		}
-		if requiresApproval && !message.Approved && message.Error == "" {
+		if message.Pending {
+			// Delegated usage is accounted once, when the resumed child
+			// completes and reports its cumulative totals.
+			if len(message.PendingApprovals) > 0 {
+				return nil, &tel.ApprovalPendingError{Approvals: message.PendingApprovals}
+			}
+			return nil, tel.ErrApprovalPending
+		}
+		if requiresApproval && !tel.ToolPreApproved(ctx) && !message.Approved && message.Error == "" {
 			return nil, fmt.Errorf("tool %q did not receive approval", name)
 		}
 		if message.Delegated {

@@ -69,9 +69,23 @@ ou, em caso de erro da ferramenta:
 
 Chamadas independentes podem chegar antes das respostas anteriores; SDKs devem atendê-las concorrentemente e correlacionar pela propriedade `call_id`. Ferramentas marcadas com `delegates` são serializadas pelo Engine para manter o orçamento compartilhado correto. O SDK executa o subagente com profundidade, passos e tokens restantes e retorna esses valores em `tool.result` (`delegated`, `steps`, `usage`) para contabilização pelo agente pai. Quando `stream` é verdadeiro, o provider envia eventos `text.delta` durante a geração.
 
+## Aprovação durável
+
+Uma tool com `requires_approval: true` chega em `tool.call` com `requires_approval` verdadeiro. O SDK responde com `"approved": true` para aprovar na hora, com `error` para negar, ou com `"pending": true` para pausar até uma decisão humana:
+
+```json
+{"type":"tool.result","call_id":"tool-1","pending":true}
+```
+
+O Engine termina o passo atual, grava a pendência no checkpoint, emite `tool.approval_requested` (`run_id`, `call_id`, `tool`, `arguments`) e encerra com sucesso. A linha `result` traz `stop_reason: "awaiting_approval"`, `partial: true` e `pending_approvals` (`run_id`, `call_id`, `tool`, `arguments`, `requested_at`). Pending exige checkpoint store, que o CLI sempre tem.
+
+A decisão é registrada fora do run com `tel approval approve <run_id> <call_id>` ou `tel approval deny <run_id> <call_id> [motivo]`. Depois, `resume_run_id` retoma o run: uma chamada aprovada é executada uma vez, e o `tool.call` chega com `requires_approval: false`; uma negada vira `{"error":"approval denied: <motivo>"}` para o modelo; sem decisão, o run pausa de novo sem chamar o modelo. `approval_timeout_millis` no pedido faz pendências sem decisão expirarem como `{"error":"approval expired"}`.
+
+Subagentes: para tools com `delegates`, o `tool.call` traz `child_run_id`. O SDK passa esse valor como `run_id` no pedido do run filho; o Engine retoma o filho se houver checkpoint com esse ID, ou inicia um run novo com ele. Se o filho terminar com `awaiting_approval`, o SDK responde ao pai com `"pending": true`, `delegated: true` e os `pending_approvals` do filho. Passos e uso do filho são contabilizados quando ele conclui.
+
 ## Conclusão
 
-O Engine envia eventos (`run.started`, `run.resumed`, `step.started`, `model.request.*`, `tool.started`, `tool.completed` e `run.completed`), cada um com `timestamp` UTC, e uma linha final `result` com `run_id`, saída, passos e uso. Em caso de falha, envia `run.failed` e encerra com código de saída diferente de zero. O ID vem em `run.started` e é preservado em `AgentRunError` nos SDKs quando uma execução interrompida pode ser retomada.
+O Engine envia eventos (`run.started`, `run.resumed`, `step.started`, `model.request.*`, `tool.started`, `tool.completed`, `tool.approval_requested` e `run.completed`), cada um com `timestamp` UTC, e uma linha final `result` com `run_id`, saída, passos e uso. Em caso de falha, envia `run.failed` e encerra com código de saída diferente de zero. O ID vem em `run.started` e é preservado em `AgentRunError` nos SDKs quando uma execução interrompida pode ser retomada.
 
 ## Retomada
 
