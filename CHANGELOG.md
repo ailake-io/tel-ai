@@ -30,6 +30,10 @@ Primeira versão pública (`0.1.0`).
 - Binários de release informam a versão da tag em vez de `0.1.0-dev`.
 - Vector store Python no Windows.
 
+### Limitações conhecidas
+
+- A instalação dos pacotes (wheel `macosx_11_0_arm64` e npm) em Macs com chip Apple ainda não foi validada no CI; o smoke de pacotes macOS roda em Intel.
+
 ### Segurança
 
 - Traces gravados com permissão `0600` e sem credenciais.
