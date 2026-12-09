@@ -32,7 +32,7 @@ Primeira versão pública (`0.1.0`).
 
 ### Limitações conhecidas
 
-- A instalação dos pacotes (wheel `macosx_11_0_arm64` e npm) em Macs com chip Apple ainda não foi validada no CI; o smoke de pacotes macOS roda em Intel.
+- O Engine e a instalação dos pacotes (wheel `macosx_11_0_arm64` e npm) em Macs com chip Apple ainda não foram validados no CI; os smoke tests macOS rodam em Intel.
 
 ### Segurança
 
