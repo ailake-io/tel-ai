@@ -53,8 +53,8 @@ jobs:
           npm ci --prefix sdks/typescript
       - name: Lint Python and TypeScript SDKs
         run: |
-          python -m pip install ruff
-          ruff check sdks/python scripts
+          python -m pip install ruff==0.15.1
+          ruff check --config sdks/python/pyproject.toml sdks/python scripts
           npx --prefix sdks/typescript tsc --noEmit -p sdks/typescript/tsconfig.json
       - run: go test -race ./...
       - name: Test Python SDK against PostgreSQL and pgvector
