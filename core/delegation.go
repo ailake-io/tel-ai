@@ -2,9 +2,11 @@ package tel
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 )
 
@@ -147,11 +149,30 @@ func SubagentTool(name, description string, agent *Agent) Tool {
 			if !ok {
 				return nil, errors.New("subagent has no shared run budget")
 			}
-			result, err := agent.Run(ctx, request.Input, nil)
+			result, err := runOrResumeChild(ctx, agent, request.Input)
 			if err != nil {
 				return nil, err
+			}
+			if result.StopReason == StopAwaitingApproval {
+				return nil, &ApprovalPendingError{Approvals: result.PendingApprovals}
 			}
 			return json.Marshal(result)
 		},
 	}
+}
+
+// runOrResumeChild resumes a child run paused for approval, or starts it with
+// the deterministic child run ID supplied by the parent.
+func runOrResumeChild(ctx context.Context, agent *Agent, input string) (RunResult, error) {
+	childID := contextRunID(ctx)
+	if childID != "" && agent.config.CheckpointStore != nil {
+		_, err := agent.config.CheckpointStore.Load(childID)
+		switch {
+		case err == nil:
+			return agent.Resume(ctx, childID, nil)
+		case !errors.Is(err, os.ErrNotExist) && !errors.Is(err, sql.ErrNoRows):
+			return RunResult{}, fmt.Errorf("load subagent checkpoint: %w", err)
+		}
+	}
+	return agent.Run(ctx, input, nil)
 }

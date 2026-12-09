@@ -65,6 +65,8 @@ type AgentConfig struct {
 	Memory             ConversationStore
 	MemoryMaxMessages  uint32
 	ApproveTool        ToolApprovalFunc
+	// ApprovalTimeout expires undecided pending approvals; zero waits forever.
+	ApprovalTimeout time.Duration
 }
 
 type Agent struct {
@@ -79,6 +81,8 @@ type RunResult struct {
 	Usage      providers.Usage `json:"usage"`
 	Partial    bool            `json:"partial,omitempty"`
 	StopReason string          `json:"stop_reason,omitempty"`
+	// PendingApprovals is set when StopReason is StopAwaitingApproval.
+	PendingApprovals []PendingApproval `json:"pending_approvals,omitempty"`
 }
 
 type Event struct {
@@ -279,7 +283,7 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 		control = &runControl{maxDepth: a.config.MaxDelegationDepth, maxSteps: a.config.MaxSteps, maxOutputTokens: a.config.MaxOutputTokens}
 		ctx = context.WithValue(ctx, runControlKey{}, control)
 	}
-	if checkpoint != nil && control != nil {
+	if checkpoint != nil && control != nil && !nested {
 		control.restore(checkpoint.ControlSteps, checkpoint.ControlInputTokens, checkpoint.ControlOutputTokens)
 	}
 	depth := delegationDepth(ctx)
@@ -287,7 +291,7 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 		return RunResult{}, fmt.Errorf("agent delegation depth %d exceeds maximum %d", depth, control.maxDepth)
 	}
 	baseSteps, baseInputTokens, baseOutputTokens := uint32(0), uint32(0), uint32(0)
-	if control != nil && checkpoint == nil {
+	if control != nil && (checkpoint == nil || nested) {
 		baseSteps, baseInputTokens, baseOutputTokens = control.totals()
 	}
 	maxMessages := a.config.MemoryMaxMessages
@@ -299,10 +303,13 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 	}
 	runID := ""
 	if checkpoint == nil {
-		var err error
-		runID, err = newRunID()
-		if err != nil {
-			return RunResult{}, fmt.Errorf("create run ID: %w", err)
+		runID = contextRunID(ctx)
+		if runID == "" {
+			var err error
+			runID, err = newRunID()
+			if err != nil {
+				return RunResult{}, fmt.Errorf("create run ID: %w", err)
+			}
 		}
 		if a.config.CheckpointStore != nil {
 			checkpoint = &RunCheckpoint{
@@ -316,6 +323,7 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 	} else {
 		runID = checkpoint.RunID
 	}
+	ctx = WithRunID(ctx, "")
 	started := time.Now().UTC()
 	if checkpoint != nil && !checkpoint.StartedAt.IsZero() {
 		started = checkpoint.StartedAt
@@ -366,7 +374,8 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 		result.Steps = totalSteps - baseSteps
 		result.Usage = providers.Usage{InputTokens: totalInputTokens - baseInputTokens, OutputTokens: totalOutputTokens - baseOutputTokens}
 	}
-	if runErr == nil && threadID != "" && a.config.Memory != nil {
+	paused := runErr == nil && result.StopReason == StopAwaitingApproval
+	if runErr == nil && !paused && threadID != "" && a.config.Memory != nil {
 		history = append(history, ConversationMessage{Role: "user", Content: input}, ConversationMessage{Role: "assistant", Content: result.Output})
 		maxMessages := a.config.MemoryMaxMessages
 		if maxMessages == 0 {
@@ -393,7 +402,7 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 			}
 		}
 	}
-	if runErr == nil && checkpoint != nil {
+	if runErr == nil && !paused && checkpoint != nil {
 		if err := a.config.CheckpointStore.Delete(runID); err != nil {
 			runErr = fmt.Errorf("delete completed run checkpoint: %w", err)
 		}
@@ -486,16 +495,34 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		}
 		providerTools = append(providerTools, providers.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})
 	}
+	pause := func(pending []PendingApproval) (RunResult, error) {
+		result.StopReason = StopAwaitingApproval
+		result.Partial = true
+		result.PendingApprovals = pending
+		if onEvent != nil {
+			for _, approval := range pending {
+				onEvent(Event{RunID: approval.RunID, Type: "tool.approval_requested", Step: result.Steps, Tool: approval.Tool, CallID: approval.CallID, Arguments: approval.Arguments})
+			}
+		}
+		if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
+			return a.fail(result, onEvent, fmt.Errorf("persist paused run: %w", err))
+		}
+		return result, nil
+	}
 	if checkpoint != nil && len(checkpoint.PendingToolCalls) > 0 {
-		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, checkpoint.PendingToolCalls, onEvent, checkpoint)
+		toolMessages, pending, err := a.executeTools(budgeted.Context(), runID, result.Steps, checkpoint.PendingToolCalls, onEvent, checkpoint)
 		if err != nil {
 			return a.fail(result, onEvent, err)
+		}
+		if len(pending) > 0 {
+			return pause(pending)
 		}
 		markRequiredTools(checkpoint.PendingToolCalls)
 		messages = append(messages, toolMessages...)
 		checkpoint.Messages = append([]providers.Message(nil), messages...)
 		checkpoint.PendingToolCalls = nil
 		checkpoint.CompletedToolMessages = nil
+		checkpoint.ApprovalRequests = nil
 		if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
 			return a.fail(result, onEvent, fmt.Errorf("persist resumed tool results: %w", err))
 		}
@@ -521,11 +548,13 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		}
 		callID := fmt.Sprintf("tel-sequence-%d", index)
 		call := providers.ToolCall{ID: callID, Name: planStep.Tool, Arguments: arguments}
-		alreadyCompleted := false
+		alreadyCompleted, awaiting := false, false
 		if checkpoint != nil {
 			_, alreadyCompleted = checkpoint.CompletedToolMessages[callID]
+			// A step paused for approval was already consumed and counted.
+			_, awaiting = checkpoint.ApprovalRequests[callID]
 		}
-		if !alreadyCompleted {
+		if !alreadyCompleted && !awaiting {
 			if result.Steps >= a.config.MaxSteps {
 				return a.fail(result, onEvent, fmt.Errorf("tool sequence exhausted the step budget: used %d, maximum %d", result.Steps, a.config.MaxSteps))
 			}
@@ -538,11 +567,19 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 				}
 			}
 		}
-		result.Steps++
+		if !awaiting {
+			result.Steps++
+		}
 		messages = append(messages, providers.Message{Role: "assistant", ToolCalls: []providers.ToolCall{call}})
-		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, []providers.ToolCall{call}, onEvent, checkpoint)
+		toolMessages, pending, err := a.executeTools(budgeted.Context(), runID, result.Steps, []providers.ToolCall{call}, onEvent, checkpoint)
 		if err != nil {
 			return a.fail(result, onEvent, fmt.Errorf("execute tool sequence step %d: %w", index, err))
+		}
+		if len(pending) > 0 {
+			if checkpoint != nil {
+				checkpoint.Steps = result.Steps
+			}
+			return pause(pending)
 		}
 		messages = append(messages, toolMessages...)
 		output := json.RawMessage(toolMessages[0].Content)
@@ -555,6 +592,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			checkpoint.ToolSequenceProgress = sequenceProgress
 			checkpoint.ToolSequenceOutputs = append([]json.RawMessage(nil), sequenceOutputs...)
 			delete(checkpoint.CompletedToolMessages, callID)
+			delete(checkpoint.ApprovalRequests, callID)
 			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
 				return a.fail(result, onEvent, fmt.Errorf("persist tool sequence progress: %w", err))
 			}
@@ -674,9 +712,12 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 				return a.fail(result, onEvent, fmt.Errorf("persist pending tool calls: %w", err))
 			}
 		}
-		toolMessages, err := a.executeTools(budgeted.Context(), runID, result.Steps, response.ToolCalls, onEvent, checkpoint)
+		toolMessages, pending, err := a.executeTools(budgeted.Context(), runID, result.Steps, response.ToolCalls, onEvent, checkpoint)
 		if err != nil {
 			return a.fail(result, onEvent, err)
+		}
+		if len(pending) > 0 {
+			return pause(pending)
 		}
 		markRequiredTools(response.ToolCalls)
 		missingAfterCalls := missingRequiredTools()
@@ -691,6 +732,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			checkpoint.Messages = append([]providers.Message(nil), messages...)
 			checkpoint.PendingToolCalls = nil
 			checkpoint.CompletedToolMessages = nil
+			checkpoint.ApprovalRequests = nil
 			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
 				return a.fail(result, onEvent, fmt.Errorf("persist completed tools: %w", err))
 			}

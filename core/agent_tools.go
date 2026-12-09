@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/tel-ai/tel/core/providers"
 )
 
-func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, calls []providers.ToolCall, onEvent func(Event), checkpoint *RunCheckpoint) ([]providers.Message, error) {
+// executeTools runs one step's tool calls. When any call is waiting for a
+// human decision it returns those approvals and no messages; completed calls
+// stay in the checkpoint so a resume does not repeat them.
+func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, calls []providers.ToolCall, onEvent func(Event), checkpoint *RunCheckpoint) ([]providers.Message, []PendingApproval, error) {
 	completed := make(map[string]providers.Message)
 	if checkpoint != nil {
 		for id, message := range checkpoint.CompletedToolMessages {
@@ -20,29 +24,49 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 	var checkpointMu sync.Mutex
 	for _, call := range calls {
 		if _, ok := a.tools[call.Name]; !ok {
-			return nil, fmt.Errorf("provider requested unknown tool %q", call.Name)
+			return nil, nil, fmt.Errorf("provider requested unknown tool %q", call.Name)
 		}
 		if call.ID == "" {
-			return nil, fmt.Errorf("provider returned empty tool call ID for %q", call.Name)
+			return nil, nil, fmt.Errorf("provider returned empty tool call ID for %q", call.Name)
 		}
 		if !json.Valid(call.Arguments) {
-			return nil, fmt.Errorf("provider returned invalid JSON arguments for tool %q", call.Name)
+			return nil, nil, fmt.Errorf("provider returned invalid JSON arguments for tool %q", call.Name)
 		}
 	}
 	for i := range calls {
 		for j := i + 1; j < len(calls); j++ {
 			if calls[i].ID == calls[j].ID {
-				return nil, fmt.Errorf("provider returned duplicate tool call ID %q", calls[i].ID)
+				return nil, nil, fmt.Errorf("provider returned duplicate tool call ID %q", calls[i].ID)
 			}
 		}
 	}
 	type toolResult struct {
 		message providers.Message
+		pending []PendingApproval
 		err     error
 	}
 	results := make([]toolResult, len(calls))
 	semaphore := make(chan struct{}, a.config.MaxParallelTools)
 	var wg sync.WaitGroup
+	recordPending := func(index int, invocation providers.ToolCall) {
+		if checkpoint == nil {
+			results[index].err = errors.New("pending approval requires a checkpoint store")
+			return
+		}
+		now := time.Now().UTC()
+		checkpointMu.Lock()
+		if checkpoint.ApprovalRequests == nil {
+			checkpoint.ApprovalRequests = make(map[string]ApprovalRequest)
+		}
+		checkpoint.ApprovalRequests[invocation.ID] = ApprovalRequest{RequestedAt: now}
+		err := a.saveCheckpoint(ctx, checkpoint)
+		checkpointMu.Unlock()
+		if err != nil {
+			results[index].err = fmt.Errorf("persist pending approval for %s: %w", invocation.Name, err)
+			return
+		}
+		results[index].pending = []PendingApproval{{RunID: runID, CallID: invocation.ID, Tool: invocation.Name, Arguments: invocation.Arguments, RequestedAt: now}}
+	}
 	for i, call := range calls {
 		if onEvent != nil {
 			if _, alreadyCompleted := completed[call.ID]; !alreadyCompleted {
@@ -65,19 +89,38 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 			defer func() { <-semaphore }()
 			tool := a.tools[invocation.Name]
 			var output json.RawMessage
+			preApproved := false
 			if tool.RequiresApproval {
-				if a.config.ApproveTool == nil {
-					output, _ = json.Marshal(map[string]string{"error": "approval handler is not configured"})
-				} else {
+				var request ApprovalRequest
+				stored := false
+				if checkpoint != nil {
+					checkpointMu.Lock()
+					request, stored = checkpoint.ApprovalRequests[invocation.ID]
+					checkpointMu.Unlock()
+				}
+				switch {
+				case stored:
+					pending, decided := a.approvalOutcome(request)
+					if pending {
+						results[index].pending = []PendingApproval{{RunID: runID, CallID: invocation.ID, Tool: invocation.Name, Arguments: invocation.Arguments, RequestedAt: request.RequestedAt}}
+						return
+					}
+					output, preApproved = decided, decided == nil
+				case a.config.ApproveTool == nil:
+					output = toolError("approval handler is not configured")
+				default:
 					approved, approvalErr := a.config.ApproveTool(ctx, tool, append(json.RawMessage(nil), invocation.Arguments...))
 					switch {
 					case ctx.Err() != nil:
 						results[index].err = ctx.Err()
 						return
+					case errors.Is(approvalErr, ErrApprovalPending):
+						recordPending(index, invocation)
+						return
 					case approvalErr != nil:
-						output, _ = json.Marshal(map[string]string{"error": "approval failed: " + approvalErr.Error()})
+						output = toolError("approval failed: " + approvalErr.Error())
 					case !approved:
-						output, _ = json.Marshal(map[string]string{"error": "approval denied"})
+						output = toolError("approval denied")
 					}
 				}
 			}
@@ -96,6 +139,10 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 					return
 				}
 				toolCtx = context.WithValue(ctx, delegationDepthKey{}, depth+1)
+				toolCtx = WithRunID(toolCtx, ChildRunID(runID, invocation.ID))
+			}
+			if preApproved {
+				toolCtx = context.WithValue(toolCtx, preApprovedKey{}, true)
 			}
 			if tool.SerializedDelegation && control != nil {
 				control.delegateMu.Lock()
@@ -105,6 +152,15 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 				var err error
 				output, err = tool.Execute(toolCtx, invocation.Arguments)
 				if err != nil {
+					var delegated *ApprovalPendingError
+					switch {
+					case errors.As(err, &delegated):
+						results[index].pending = delegated.Approvals
+						return
+					case errors.Is(err, ErrApprovalPending) && tool.RequiresApproval:
+						recordPending(index, invocation)
+						return
+					}
 					if ctx.Err() != nil {
 						results[index].err = ctx.Err()
 						return
@@ -117,6 +173,9 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: string(output)}
 			if checkpoint != nil {
 				checkpointMu.Lock()
+				if checkpoint.CompletedToolMessages == nil {
+					checkpoint.CompletedToolMessages = make(map[string]providers.Message)
+				}
 				checkpoint.CompletedToolMessages[invocation.ID] = message
 				persistErr := a.saveCheckpoint(ctx, checkpoint)
 				checkpointMu.Unlock()
@@ -129,15 +188,25 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 		}(i, call)
 	}
 	wg.Wait()
-	messages := make([]providers.Message, len(calls))
-	for i, result := range results {
+	var pending []PendingApproval
+	for _, result := range results {
 		if result.err != nil {
-			return nil, result.err
+			return nil, nil, result.err
 		}
-		messages[i] = result.message
+		pending = append(pending, result.pending...)
+	}
+	messages := make([]providers.Message, 0, len(calls))
+	for i, result := range results {
+		if result.pending != nil {
+			continue
+		}
+		messages = append(messages, result.message)
 		if onEvent != nil {
 			onEvent(Event{RunID: runID, Type: "tool.completed", Step: step, Tool: calls[i].Name, CallID: calls[i].ID, Text: result.message.Content})
 		}
 	}
-	return messages, nil
+	if len(pending) > 0 {
+		return nil, pending, nil
+	}
+	return messages, nil, nil
 }

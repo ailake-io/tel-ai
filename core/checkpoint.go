@@ -47,6 +47,7 @@ type RunCheckpoint struct {
 	ToolSequenceOutputs   []json.RawMessage            `json:"tool_sequence_outputs,omitempty"`
 	PendingToolCalls      []providers.ToolCall         `json:"pending_tool_calls,omitempty"`
 	CompletedToolMessages map[string]providers.Message `json:"completed_tool_messages,omitempty"`
+	ApprovalRequests      map[string]ApprovalRequest   `json:"approval_requests,omitempty"`
 	Events                []Event                      `json:"events,omitempty"`
 	StartedAt             time.Time                    `json:"started_at"`
 	UpdatedAt             time.Time                    `json:"updated_at"`
@@ -291,11 +292,12 @@ func (a *Agent) fingerprint() string {
 		ToolSequence  []ToolSequenceStep `json:"tool_sequence,omitempty"`
 		Temperature   *float64           `json:"temperature,omitempty"`
 		Streaming     bool               `json:"streaming"`
+		Approval      time.Duration      `json:"approval_timeout,omitempty"`
 	}{
 		Model: a.config.Model, Provider: a.config.Provider.Name(), Instructions: a.config.Instructions,
 		OutputSchema: a.config.OutputSchema, Tools: tools, RequiredTools: a.config.RequiredTools,
 		ToolSequence: a.config.ToolSequence, Temperature: a.config.Temperature,
-		Streaming: a.config.Stream,
+		Streaming: a.config.Stream, Approval: a.config.ApprovalTimeout,
 	})
 	sum := sha256.Sum256(value)
 	return hex.EncodeToString(sum[:])
