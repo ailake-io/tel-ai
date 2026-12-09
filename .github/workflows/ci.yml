@@ -191,6 +191,7 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
+          echo "TEL_VERSION=$version" >> "$GITHUB_ENV"
           python - "$version" <<'PY'
           from pathlib import Path
           import re
