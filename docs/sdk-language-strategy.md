@@ -44,7 +44,7 @@ Os guias [`funcionalidades`](funcionalidades.md), [`integrações`](integrations
 
 ## Transporte real entre SDKs e Engine
 
-O protocolo usado hoje por Python e TypeScript é JSON-lines em pipes locais (`tel run --stdio` e `tel workflow`). Tools nativas e handlers de workflow permanecem no processo da aplicação; tools WASM são encaminhadas ao Engine para execução isolada. O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas os SDKs atuais não usam clientes ou servidores gRPC.
+O protocolo usado hoje por Python e TypeScript é JSON-lines em pipes locais (`tel run --stdio` e `tel workflow`). Tools nativas e handlers de workflow permanecem no processo da aplicação; tools WASM são encaminhadas ao Engine para execução isolada. Não há clientes ou servidores gRPC.
 
 Go chama a API do Engine dentro do mesmo processo. Não há daemon remoto. Tools normais executam no processo da aplicação; os SDKs também podem enviar módulos WASM ao Engine para execução sem imports de host. MCP continua usando sessões que a aplicação já controla. Os três SDKs incluem um vector store local com formato de arquivo compartilhado e adapters PostgreSQL/pgvector; embeddings são fornecidos pela aplicação.
 

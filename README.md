@@ -25,7 +25,6 @@ O guia de funcionalidades apresenta as APIs, pré-requisitos e caminhos de uso d
 ## Estrutura
 
 ```text
-proto/tel/runtime/v1/  Contrato do runtime
 core/cmd/tel/          CLI `tel`
 core/                  API Go in-process (`github.com/tel-ai/tel/core`)
 core/providers/         Contratos e adaptadores públicos de providers em Go
