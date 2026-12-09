@@ -8,7 +8,8 @@ import os
 import platform
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, create_model
@@ -26,6 +27,9 @@ class RunResult:
     steps: int
     usage: dict[str, int]
     stop_reason: str | None = None
+    partial: bool = False
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
+    """Tool calls waiting for a human decision when stop_reason is "awaiting_approval"."""
 
 
 
@@ -61,6 +65,7 @@ class Agent:
         retry_initial_backoff: float = 0.1,
         retry_max_backoff: float = 2.0,
         approve_tool: Callable[[dict[str, Any]], Any] | None = None,
+        approval_timeout: float | timedelta | None = None,
     ) -> None:
         if max_steps <= 0 or max_output_tokens <= 0 or max_parallel_tools <= 0 or timeout <= 0 or max_delegation_depth < 0 or not 0 <= max_retries <= 9 or retry_initial_backoff <= 0 or retry_max_backoff < retry_initial_backoff:
             raise ValueError("max_steps, max_output_tokens, max_parallel_tools, and timeout must be positive")
@@ -117,6 +122,11 @@ class Agent:
         self.retry_initial_backoff = retry_initial_backoff
         self.retry_max_backoff = retry_max_backoff
         self.approve_tool = approve_tool
+        if isinstance(approval_timeout, timedelta):
+            approval_timeout = approval_timeout.total_seconds()
+        if approval_timeout is not None and approval_timeout <= 0:
+            raise ValueError("approval_timeout must be positive")
+        self.approval_timeout = approval_timeout
         if any(item.subagent is not None for item in self.tools) and max_delegation_depth == 0:
             raise ValueError("subagent tools require max_delegation_depth > 0")
 
@@ -147,6 +157,26 @@ class Agent:
         """Resume a checkpoint with the same tools, model, and instructions."""
         return await self._run("", on_event=on_event, resume_run_id=run_id)
 
+    async def approve(self, run_id: str, call_id: str) -> None:
+        """Approve a tool call paused with "pending"; call resume() afterwards."""
+        await self._decide("approve", run_id, call_id)
+
+    async def deny(self, run_id: str, call_id: str, reason: str = "") -> None:
+        """Deny a tool call paused with "pending"; the model sees the reason on resume()."""
+        await self._decide("deny", run_id, call_id, *([reason] if reason else []))
+
+    async def _decide(self, action: str, run_id: str, call_id: str, *extra: str) -> None:
+        executable = self._engine_path()
+        if not executable:
+            raise RuntimeError("tel engine not found; install the tel binary or set TEL_BIN")
+        process = await asyncio.create_subprocess_exec(
+            executable, "approval", action, run_id, call_id, *extra,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0:
+            raise RuntimeError(stderr.decode().strip() or f"tel approval {action} failed")
+
     async def _run(
         self,
         input: str,
@@ -159,6 +189,7 @@ class Agent:
         max_output_tokens: int | None = None,
         thread_id: str = "",
         resume_run_id: str = "",
+        run_id: str = "",
     ) -> RunResult:
         """Internal execution hook used by persistent Thread handles."""
         executable = self._engine_path()
@@ -239,6 +270,10 @@ class Agent:
             request["output_schema"] = schema
         if resume_run_id:
             request["resume_run_id"] = resume_run_id
+        if run_id:
+            request["run_id"] = run_id
+        if self.approval_timeout is not None:
+            request["approval_timeout_millis"] = max(1, int(self.approval_timeout * 1000))
         process = await asyncio.create_subprocess_exec(
             executable,
             "run",
@@ -253,7 +288,7 @@ class Agent:
         tool_map = {item.name: item for item in self.tools}
         final: dict[str, Any] | None = None
         tool_tasks: set[asyncio.Task[None]] = set()
-        run_id: str | None = resume_run_id or None
+        run_id = resume_run_id or run_id or None
         try:
             async with asyncio.timeout(self.timeout + 1):
                 async for line in process.stdout:
@@ -288,9 +323,10 @@ class Agent:
         if process.returncode != 0 or final is None:
             raise AgentRunError(stderr.decode().strip() or "tel engine exited before returning a result", run_id)
         output: Any = final["output"]
-        if isinstance(self.output_schema, type) and issubclass(self.output_schema, BaseModel):
+        if isinstance(self.output_schema, type) and issubclass(self.output_schema, BaseModel) and final.get("stop_reason") != "awaiting_approval":
             output = self.output_schema.model_validate_json(output)
-        return RunResult(output, final["run_id"], final["steps"], final.get("usage", {}), final.get("stop_reason"))
+        pending = final.get("pending_approvals") or []
+        return RunResult(output, final["run_id"], final["steps"], final.get("usage", {}), final.get("stop_reason"), bool(final.get("partial")), pending)
 
     @staticmethod
     def _engine_path() -> str | None:
@@ -322,12 +358,18 @@ class Agent:
             if isinstance(raw_arguments, str):
                 raw_arguments = json.loads(raw_arguments)
             arguments = selected.input_model.model_validate(raw_arguments)
-            if selected.requires_approval or event.get("requires_approval", False):
+            # The Engine sends requires_approval=false for calls already approved durably.
+            if event.get("requires_approval", selected.requires_approval):
                 if self.approve_tool is None:
                     raise PermissionError(f"tool {selected.name!r} requires approval but no approve_tool callback is configured")
                 decision = self.approve_tool({"tool": selected.name, "arguments": arguments.model_dump(), "call_id": event.get("call_id")})
                 if inspect.isawaitable(decision):
                     decision = await decision
+                if decision == "pending":
+                    response = {"type": "tool.result", "call_id": event["call_id"], "pending": True}
+                    process.stdin.write((json.dumps(response) + "\n").encode())
+                    await process.stdin.drain()
+                    return
                 if decision is not True:
                     raise PermissionError(f"tool {selected.name!r} was denied")
                 approved = True
@@ -342,7 +384,18 @@ class Agent:
                     max_delegation_depth=maximum,
                     max_steps=int(event.get("remaining_steps", 0)),
                     max_output_tokens=int(event.get("remaining_output_tokens", 0)),
+                    run_id=event.get("child_run_id") or "",
                 )
+                usage = {"input_tokens": child.usage.get("input_tokens", 0), "output_tokens": child.usage.get("output_tokens", 0)}
+                if child.stop_reason == "awaiting_approval":
+                    response = {
+                        "type": "tool.result", "call_id": event["call_id"], "pending": True,
+                        "pending_approvals": child.pending_approvals, "delegated": True,
+                        "steps": child.steps, "usage": usage,
+                    }
+                    process.stdin.write((json.dumps(response) + "\n").encode())
+                    await process.stdin.drain()
+                    return
                 child_output = child.output.model_dump() if isinstance(child.output, BaseModel) else child.output
                 response = {
                     "type": "tool.result", "call_id": event["call_id"],
