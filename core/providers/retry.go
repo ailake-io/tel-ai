@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"syscall"
 	"time"
 )
 
@@ -92,7 +93,10 @@ func retryable(err error) bool {
 		return status.Retryable()
 	}
 	var network net.Error
-	return errors.As(err, &network) && (network.Timeout() || network.Temporary())
+	if errors.As(err, &network) && network.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED)
 }
 
 func (p RetryPolicy) backoff(attempt uint32) time.Duration {

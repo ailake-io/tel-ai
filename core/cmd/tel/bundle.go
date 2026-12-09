@@ -191,8 +191,7 @@ func addBundleFile(files map[string][]byte, source string) error {
 }
 
 func writeZipFile(zw *zip.Writer, name string, data []byte) error {
-	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
-	header.SetModTime(time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC))
+	header := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC)}
 	header.SetMode(0644)
 	w, err := zw.CreateHeader(header)
 	if err != nil {

@@ -21,7 +21,7 @@ type AzureOpenAI struct{ *OpenAICompatible }
 
 func NewAzureOpenAI(config AzureOpenAIConfig) (*AzureOpenAI, error) {
 	if strings.TrimSpace(config.BaseURL) == "" {
-		return nil, errors.New("Azure OpenAI base URL is required")
+		return nil, errors.New("azure openai: base URL is required")
 	}
 	capabilities := config.Capabilities
 	if capabilities == (Capabilities{}) {

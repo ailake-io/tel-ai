@@ -3,7 +3,10 @@ package providers
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -71,4 +74,14 @@ func (p *retryTestStreamProvider) Stream(_ context.Context, _ Request, emit func
 		return Response{}, err
 	}
 	return Response{}, errors.New("temporary stream failure")
+}
+
+func TestRetryableConnectionReset(t *testing.T) {
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	if !retryable(reset) {
+		t.Fatal("connection reset should be retryable")
+	}
+	if retryable(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}) {
+		t.Fatal("connection refused should not be retryable")
+	}
 }
