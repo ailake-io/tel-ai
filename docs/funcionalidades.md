@@ -85,9 +85,21 @@ if err != nil && result.RunID != "" {
 
 Em Python/TypeScript, capture `AgentRunError` e passe seu `run_id`/`runId` para `thread.resume(run_id, input)`; os SDKs já configuram o armazenamento local padrão.
 
+Checkpoints também guardam runs pausados por aprovação humana durável: `stop_reason == "awaiting_approval"` não é falha, e `resume` continua o run depois que a decisão foi registrada. Veja a seção abaixo.
+
+## Aprovação de tools
+
+`require_approval`/`requireApproval` (Go: `Tool.RequiresApproval`) marca tools que dependem de uma decisão antes de executar. O callback `approve_tool`/`approveTool`/`AgentConfig.ApproveTool` decide:
+
+- **verdadeiro:** executa a tool;
+- **falso:** a tool não executa e o modelo recebe `{"error": "approval denied"}`;
+- **pending** (`"pending"`, `'pending'` ou `tel.ErrApprovalPending`): aprovação humana durável. O run termina o passo atual, grava o checkpoint e retorna `awaiting_approval` com `pending_approvals`/`pendingApprovals`. A decisão vem depois, de qualquer processo, por `agent.approve(run_id, call_id)`, `agent.deny(run_id, call_id, motivo)` ou `tel approval approve|deny <run_id> <call_id> [motivo]`, e `agent.resume(run_id)` continua o run.
+
+Na retomada, uma chamada aprovada roda uma única vez; uma negada chega ao modelo como `approval denied: <motivo>`; sem decisão, o run pausa de novo sem chamar o modelo. `approval_timeout`/`approvalTimeoutMs`/`ApprovalTimeout` é opcional: sem ele, a pendência espera indefinidamente; com ele, pendências vencidas viram `approval expired`. Pausas dentro de subagentes pausam o agente pai; o `run_id` de cada pendência indica o run que deve receber a decisão. Exemplos completos no [guia de colaboração](agent-collaboration.md#aprovação-humana-durável).
+
 ## Delegação e subagentes
 
-Use `subagent_tool`/`subagentTool` ou `tel.SubagentTool` para expor um segundo agente como tool. Configure `max_delegation_depth`/`maxDelegationDepth` maior que zero no agente pai. Os orçamentos restantes de passos e tokens são encaminhados ao filho; mantenha a profundidade pequena para limitar custo e ciclos. Agentes no mesmo processo também podem compartilhar uma sala com `InMemoryProjectConversation`. `require_approval`/`requireApproval` marca tools que aguardam a decisão da aplicação antes da execução.
+Use `subagent_tool`/`subagentTool` ou `tel.SubagentTool` para expor um segundo agente como tool. Configure `max_delegation_depth`/`maxDelegationDepth` maior que zero no agente pai. Os orçamentos restantes de passos e tokens são encaminhados ao filho; mantenha a profundidade pequena para limitar custo e ciclos. Agentes no mesmo processo também podem compartilhar uma sala com `InMemoryProjectConversation`. Cada subagente roda com um run ID derivado do run pai e da chamada, o que permite retomar um subagente pausado por aprovação durável sem repeti-lo.
 
 ## Workflows duráveis distribuídos
 
@@ -123,7 +135,7 @@ Configure `max_retries`/`maxRetries` e backoff inicial/máximo. Go também permi
 
 ## CLI e protocolo
 
-O CLI contém `run`, `trace`, `replay`, `eval`, `workflow`, `pack`, `bundle verify` e `version`. SDKs usam `tel run --stdio` em JSON-lines para executar agentes, e `tel workflow` para operações da fila. Para integrar outro cliente, consulte o [contrato JSON-lines](stdio-protocol.md). Para builds locais do binário, consulte o [`README`](../README.md#desenvolvimento-local).
+O CLI contém `run`, `trace`, `replay`, `eval`, `workflow`, `approval`, `pack`, `bundle verify` e `version`. `tel approval approve|deny <run_id> <call_id> [motivo]` registra decisões de aprovação durável no checkpoint store configurado (arquivo local ou `TEL_DATABASE_URL`). SDKs usam `tel run --stdio` em JSON-lines para executar agentes, e `tel workflow` para operações da fila. Para integrar outro cliente, consulte o [contrato JSON-lines](stdio-protocol.md). Para builds locais do binário, consulte o [`README`](../README.md#desenvolvimento-local).
 
 ## Benchmarks
 

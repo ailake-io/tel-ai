@@ -131,11 +131,11 @@ jobs:
   platform-smoke:
     name: Clean runner smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Temporarily skip macOS runners while GitHub-hosted capacity is unstable.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # macOS arm64 hosted runners are capacity-constrained; see package-smoke.
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -251,12 +251,13 @@ jobs:
   package-smoke:
     name: Install packaged SDKs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Temporarily skip macOS runners while GitHub-hosted capacity is unstable.
     needs: [distribution]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # macOS arm64 hosted runners are capacity-constrained; the Intel image
+        # still smoke-tests the packaged darwin wheel and npm tarball.
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -297,3 +298,43 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
           fi
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [github-release]
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tel-ai-distributions-${{ github.run_id }}
+          path: dist/release
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/release/python
+
+  publish-npm:
+    name: Publish to npm
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [github-release]
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v8
+        with:
+          name: tel-ai-distributions-${{ github.run_id }}
+          path: dist/release
+      - name: Publish tarball with provenance
+        run: |
+          tag=latest
+          case "$GITHUB_REF_NAME" in *-*) tag=next ;; esac
+          npm publish dist/release/npm/*.tgz --access public --provenance --tag "$tag"

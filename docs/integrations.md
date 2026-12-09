@@ -78,7 +78,7 @@ Uma conversa persistente usa `agent.thread(id)` nos SDKs e `RunInThread` em Go. 
 
 `subagent_tool`/`subagentTool` e `tel.SubagentTool` expõem outro agente como tool. A profundidade é obrigatória e os SDKs encaminham ao filho o orçamento de passos e tokens restante. A memória da conversa persiste turnos concluídos; checkpoints permitem retomar execuções interrompidas mantendo a conversa e os resultados de tools já concluídas.
 
-Use `InMemoryProjectConversation` e `project_conversation_tools`/`projectConversationTools` para compartilhar mensagens broadcast ou diretas entre agentes do mesmo processo. Para ações sensíveis, `require_approval`/`requireApproval` e os callbacks `approve_tool`/`approveTool` fazem a aplicação decidir antes de executar a tool. Fallback de provider pode ser configurado com `Provider.with_fallbacks`/`Provider.withFallbacks`, com um alias de modelo por endpoint de fallback. Detalhes e limites estão no [guia de colaboração](agent-collaboration.md).
+Use `InMemoryProjectConversation` e `project_conversation_tools`/`projectConversationTools` para compartilhar mensagens broadcast ou diretas entre agentes do mesmo processo. Para ações sensíveis, `require_approval`/`requireApproval` e os callbacks `approve_tool`/`approveTool` fazem a aplicação decidir antes de executar a tool. Quando a decisão é humana e pode demorar, o callback retorna pending: o run pausa com `awaiting_approval`, e a aplicação registra a decisão com `approve`/`deny` (ou `tel approval`) e chama `resume`. Fallback de provider pode ser configurado com `Provider.with_fallbacks`/`Provider.withFallbacks`, com um alias de modelo por endpoint de fallback. Detalhes e limites estão no [guia de colaboração](agent-collaboration.md).
 
 ## Retomada de execução
 
@@ -107,6 +107,8 @@ try {
 ```
 
 Em Go, configure `AgentConfig.CheckpointStore` (por exemplo, `NewFileCheckpointStore(".tel/runs/checkpoints")`) e chame `agent.Resume(ctx, runID, onEvent)`. `NewPostgresStore(db)` implementa checkpoints compartilhados e claims distribuídas. Chame `EnsureSchema(ctx)` uma vez em cada implantação; no CLI JSON-lines, `TEL_DATABASE_URL` ativa esse backend. O runtime mantém provider, modelo, instruções e tools compatíveis; limites de passos/tokens podem ser aumentados ao retomar. Uma tool que ainda estava executando quando o processo caiu pode ser chamada novamente; proteja efeitos externos com operações idempotentes.
+
+Runs pausados por aprovação humana durável usam o mesmo checkpoint: registre a decisão com `agent.approve`/`agent.deny` (Go: `ApproveToolCall`/`DenyToolCall` ou `tel.DecideToolApproval(store, runID, callID, approved, reason)`) e chame `resume`. Com `TEL_DATABASE_URL`, decisão e retomada podem acontecer em máquinas diferentes. Essa aprovação é por chamada de tool decidida no momento; a aprovação por etapa de workflow, abaixo, é configurada na definição do workflow.
 
 ## Workflows duráveis
 
