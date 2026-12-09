@@ -18,7 +18,7 @@ Workers de workflow ─ SDK ou API Go ─ PostgreSQL compartilhado
 Runtime/SDKs ─ exportação OTLP/HTTP ─ collector configurado pelo usuário
 ```
 
-O diretório `proto/tel/runtime/v1` contém schemas Protobuf, mas não é o transporte usado pelos SDKs atuais. Não há daemon remoto nem servidor gRPC. Tools normais rodam no processo da aplicação; módulos WebAssembly rodam isolados, sem imports de host.
+O contrato entre SDKs e Engine é o protocolo JSON-lines descrito em [`stdio-protocol.md`](stdio-protocol.md). Não há daemon remoto nem servidor gRPC. Tools normais rodam no processo da aplicação; módulos WebAssembly rodam isolados, sem imports de host.
 
 ## Interfaces e comandos
 
@@ -65,7 +65,6 @@ Testes locais cobrem protocolos de providers com fixtures e Ollama: tool calling
 ## Estrutura atual do repositório
 
 ```text
-proto/tel/runtime/v1/       schemas do protocolo do runtime
 core/cmd/tel/               CLI e Engine
 core/                       API Go, agente, workflows, storage e observabilidade
 core/providers/             interfaces e adapters de providers
