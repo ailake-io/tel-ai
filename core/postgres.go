@@ -120,7 +120,10 @@ func (s *PostgresStore) Claim(runID string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("claim postgres checkpoint: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("claim postgres checkpoint: %w", err)
+	}
 	if n == 0 {
 		return nil, ErrRunAlreadyResuming
 	}
@@ -304,7 +307,9 @@ func (s *PostgresStore) ClaimNext(ctx context.Context, lease time.Duration) (Wor
 	r.Status = "running"
 	r.Attempts++
 	r.Input = json.RawMessage(input)
-	_ = json.Unmarshal(outputs, &r.Outputs)
+	if err = json.Unmarshal(outputs, &r.Outputs); err != nil {
+		return r, fmt.Errorf("decode workflow %s outputs: %w", r.ID, err)
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE tel_workflows SET status='running',attempts=$2,lease_token=$3,lease_until=now()+$4 * interval '1 second',updated_at=now() WHERE id=$1`, r.ID, r.Attempts, token, lease.Seconds())
 	if err != nil {
 		return r, err
@@ -329,31 +334,25 @@ func (s *PostgresStore) CommitStep(ctx context.Context, id, token string, output
 		res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET status=$5,error=$3,available_at=now()+$4 * interval '1 second',lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status='running' AND lease_token=$2`, id, token, failure, retryAfter.Seconds(), status)
 		return leaseRows(res, err)
 	}
-	var outputs []byte
-	var step int
-	var name, version string
-	err := s.DB.QueryRowContext(ctx, `SELECT outputs,step,name,version FROM tel_workflows WHERE id=$1 AND status='running' AND lease_token=$2`, id, token).Scan(&outputs, &step, &name, &version)
-	if err != nil {
-		return err
-	}
-	var list []json.RawMessage
-	_ = json.Unmarshal(outputs, &list)
-	list = append(list, output)
-	encoded, _ := json.Marshal(list)
 	status := "queued"
 	if done {
 		status = "succeeded"
 	}
-	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET outputs=$3,step=$4,status=$5,attempts=0,error=NULL,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND lease_token=$2`, id, token, string(encoded), step+1, status)
+	res, err := s.DB.ExecContext(ctx, `UPDATE tel_workflows SET outputs=outputs || jsonb_build_array($3::jsonb),step=step+1,status=$4,attempts=0,error=NULL,lease_token=NULL,lease_until=NULL,updated_at=now() WHERE id=$1 AND status='running' AND lease_token=$2`, id, token, string(output), status)
 	return leaseRows(res, err)
 }
 func (s *PostgresStore) Get(ctx context.Context, id string) (WorkflowRun, error) {
 	var r WorkflowRun
 	var input, outputs []byte
 	err := s.DB.QueryRowContext(ctx, `SELECT id,name,version,input,outputs,step,attempts,approved_step,status,COALESCE(error,'') FROM tel_workflows WHERE id=$1`, id).Scan(&r.ID, &r.Name, &r.Version, &input, &outputs, &r.Step, &r.Attempts, &r.ApprovedStep, &r.Status, &r.Error)
+	if err != nil {
+		return r, err
+	}
 	r.Input = json.RawMessage(input)
-	_ = json.Unmarshal(outputs, &r.Outputs)
-	return r, err
+	if err := json.Unmarshal(outputs, &r.Outputs); err != nil {
+		return r, fmt.Errorf("decode workflow %s outputs: %w", id, err)
+	}
+	return r, nil
 }
 func leaseRows(res sql.Result, err error) error {
 	if err != nil {
