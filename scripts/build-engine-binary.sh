@@ -25,7 +25,7 @@ fi
 
 out_name="tel-${target_os}-${target_arch}${suffix}"
 tmp_path="${TMPDIR:-/tmp}/${out_name}"
-GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 "$go_bin" build -buildvcs=false -trimpath -ldflags='-s -w' -o "$tmp_path" ./core/cmd/tel
+GOOS="$target_os" GOARCH="$target_arch" CGO_ENABLED=0 "$go_bin" build -buildvcs=false -trimpath -ldflags="-s -w${TEL_VERSION:+ -X main.version=$TEL_VERSION}" -o "$tmp_path" ./core/cmd/tel
 mkdir -p sdks/python/src/tel/bin sdks/typescript/bin
 cp "$tmp_path" "sdks/python/src/tel/bin/$out_name"
 cp "$tmp_path" "sdks/typescript/bin/$out_name"
