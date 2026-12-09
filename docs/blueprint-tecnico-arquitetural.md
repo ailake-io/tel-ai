@@ -53,7 +53,7 @@ O CLI é consultado com `tel help`; exemplos prontos e comandos de execução es
 - Aprovações acontecem dentro da execução ativa via callback; não há fila durável para aprovar uma execução depois que o processo parou.
 - A sala em memória de conversa entre agentes serve processos únicos; o adapter PostgreSQL permite persistência e coordenação entre processos. A aplicação inicia os agentes e define seus IDs de sala/projeto.
 - MCP adapta tools/resources/prompts de uma sessão criada pelo aplicativo; não gerencia transporte, autorização nem credenciais.
-- A aplicação fornece embeddings e escolhe entre o vector store local, pgvector ou serviços externos. O adapter pgvector não cria índice aproximado por padrão.
+- A aplicação fornece embeddings e escolhe entre o vector store local, pgvector ou serviços externos. O `ensure_schema`/`EnsureSchema` do adapter pgvector cria um índice HNSW (busca aproximada) escolhido pela dimensão; veja [`vector-store.md`](vector-store.md).
 - Compatibilidade por protocolo não garante que todo recurso funcione em todos os modelos, endpoints ou regiões.
 
 ## Distribuição e validação
