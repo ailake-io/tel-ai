@@ -7,6 +7,7 @@ Mudanças relevantes do tel-ai. O formato segue [Keep a Changelog](https://keepa
 Primeira versão pública (`0.1.0`).
 
 ### Adicionado
+- Aprovação humana durável de tools: o callback de aprovação pode retornar pending; o run pausa com `awaiting_approval`, a decisão é registrada com `approve`/`deny` ou `tel approval`, e `resume` continua do ponto exato, inclusive quando a pendência está dentro de um subagente.
 
 - Engine Go com loop de agente, tools locais concorrentes, limites de passos, tokens e tempo, eventos e streaming.
 - SDKs Python (Pydantic) e TypeScript (Zod) com a mesma interface, falando com o Engine pelo protocolo JSON-lines.
