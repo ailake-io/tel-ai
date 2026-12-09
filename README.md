@@ -124,7 +124,7 @@ O desenho contempla providers hospedados, gateways agregadores e runtimes locais
 
 Alvos implementados: OpenAI Chat Completions, OpenRouter, Anthropic Messages, Cohere Chat v2, Mistral, xAI, DeepSeek, Google Gemini Interactions, AWS Bedrock Converse/ConverseStream, Vertex AI `generateContent`/`streamGenerateContent`, Azure OpenAI v1 Chat Completions e endpoints OpenAI-compatible. Bedrock usa a cadeia padrão AWS; Vertex usa Application Default Credentials; Azure usa `api-key`. Ainda faltam validação com credenciais hospedadas e suporte a recursos multimodais fora do contrato comum.
 
-Consulte [a arquitetura e o estado atual](blueprint_t_cnico_e_arquitetural_tel_ai.md) para os componentes implementados, limitações e próximos passos.
+Consulte [a arquitetura e o estado atual](docs/blueprint-tecnico-arquitetural.md) para os componentes implementados, limitações e próximos passos.
 
 As APIs atualmente mantidas são [Python, TypeScript/JavaScript e Go](docs/sdk-language-strategy.md). Outras linguagens ficam fora do escopo atual.
 

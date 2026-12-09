@@ -43,7 +43,7 @@ Python e TypeScript executam funções de tool e handlers de workflow no process
 - Vector stores em arquivo JSON ou PostgreSQL com pgvector, com busca por cosseno, filtros de metadata e embeddings fornecidos pela aplicação.
 - Adapters para sessões MCP já conectadas pelo aplicativo, Agent Skills no formato `SKILL.md` e retrievers para integração RAG.
 
-O CLI é consultado com `tel help`; exemplos prontos e comandos de execução estão em [`examples/`](examples/README.md). Configuração de providers, workflows e OTLP está em [`docs/integrations.md`](docs/integrations.md), e o uso das APIs está em [`docs/funcionalidades.md`](docs/funcionalidades.md).
+O CLI é consultado com `tel help`; exemplos prontos e comandos de execução estão em [`examples/`](../examples/README.md). Configuração de providers, workflows e OTLP está em [`docs/integrations.md`](integrations.md), e o uso das APIs está em [`docs/funcionalidades.md`](funcionalidades.md).
 
 ## O que os recursos não fornecem
 
@@ -60,7 +60,7 @@ O CLI é consultado com `tel help`; exemplos prontos e comandos de execução es
 
 O CI testa Go, Python e TypeScript, builds limpos e smoke tests de pacotes em Linux, macOS e Windows nas arquiteturas configuradas. Builds de release anexados a tags geram wheels Python e tarballs npm com Engines nativos. O repositório ainda não publica automaticamente no PyPI ou npm.
 
-Testes locais cobrem protocolos de providers com fixtures e Ollama: tool calling nos SDKs, saída estruturada, eval com judge e embeddings com pgvector. A exportação OTLP foi verificada contra um collector local. Uma execução local de 100.000 workflows PostgreSQL terminou em 369,5 s; ainda falta o soak prolongado em infraestrutura representativa. Também faltam validar adapters com contas e endpoints hospedados e a exportação contra collectors remotos autenticados. Os benchmarks e limites medidos estão em [`docs/benchmarking.md`](docs/benchmarking.md); valores são específicos do ambiente e não indicam paridade funcional com outros frameworks.
+Testes locais cobrem protocolos de providers com fixtures e Ollama: tool calling nos SDKs, saída estruturada, eval com judge e embeddings com pgvector. A exportação OTLP foi verificada contra um collector local. Uma execução local de 100.000 workflows PostgreSQL terminou em 369,5 s; ainda falta o soak prolongado em infraestrutura representativa. Também faltam validar adapters com contas e endpoints hospedados e a exportação contra collectors remotos autenticados. Os benchmarks e limites medidos estão em [`docs/benchmarking.md`](benchmarking.md); valores são específicos do ambiente e não indicam paridade funcional com outros frameworks.
 
 ## Estrutura atual do repositório
 
