@@ -1,6 +1,6 @@
 # Aprovação durável de tools em agentes
 
-Status: aprovado (2026-12-09). Abordagem B escolhida, sem prazo por padrão e com `approval_timeout` opcional.
+Status: implementado (2026-12-09). Abordagem B escolhida, sem prazo por padrão e com `approval_timeout` opcional.
 
 ## Intenção
 

@@ -69,6 +69,39 @@ await agent.approve(item["run_id"], item["call_id"])  # ou agent.deny(run_id, ca
 result = await agent.resume(paused.trace_id)
 ```
 
+TypeScript:
+
+```ts
+const agent = new Agent({ ...config, tools: [requireApproval(pay)], approveTool: () => 'pending' });
+const paused = await agent.run('pague a fatura 42');
+for (const item of paused.pendingApprovals ?? []) await salvarParaRevisao(item);
+
+// depois:
+await agent.approve(item.run_id, item.call_id); // ou agent.deny(item.run_id, item.call_id, 'motivo')
+const result = await agent.resume(paused.traceId);
+```
+
+Go:
+
+```go
+agent, _ := tel.NewAgent(tel.AgentConfig{
+    // ... modelo, provider, limites e Tools com RequiresApproval: true
+    CheckpointStore: store,
+    ApproveTool: func(ctx context.Context, tool tel.Tool, args json.RawMessage) (bool, error) {
+        return false, tel.ErrApprovalPending
+    },
+})
+paused, _ := agent.Run(ctx, "pague a fatura 42", nil)
+if paused.StopReason == tel.StopAwaitingApproval {
+    item := paused.PendingApprovals[0]
+    _ = agent.ApproveToolCall(ctx, item.RunID, item.CallID) // ou DenyToolCall(ctx, runID, callID, "motivo")
+    result, err := agent.Resume(ctx, paused.RunID, nil)
+    _, _ = result, err
+}
+```
+
+O callback pode misturar respostas: aprovar na hora abaixo de um valor e retornar pending acima dele, por exemplo.
+
 Na retomada, uma chamada aprovada roda uma única vez. Uma negada chega ao modelo como `{"error": "approval denied: <motivo>"}`. Sem decisão, o run pausa de novo sem chamar o modelo. `approval_timeout`/`approvalTimeoutMs`/`ApprovalTimeout` (opcional, sem prazo por padrão) faz pendências sem decisão expirarem como `approval expired`. Fora dos SDKs, use `tel approval approve|deny <run_id> <call_id> [motivo]`, e em Go `Agent.ApproveToolCall`/`DenyToolCall` ou `tel.DecideToolApproval`.
 
 Callbacks que retornam só verdadeiro/falso continuam funcionando como antes. Pending exige checkpoint store (o CLI sempre tem; em Go, configure `CheckpointStore`).
