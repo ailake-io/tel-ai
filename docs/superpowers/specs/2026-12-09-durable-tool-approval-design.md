@@ -108,7 +108,14 @@ O objetivo é que, **quando a aplicação quiser**, uma chamada de tool fique pe
 
 ## Decisões minhas (revisar)
 
-- **Subagentes:** pending dentro de um subagente (tool `delegates`) não é suportado nesta versão. Retorna o erro "pending approval is not supported in delegated runs". Propagar a pausa do filho para o pai fica para depois.
+- **Subagentes (pedido do usuário: entra nesta versão, junto com o resto):** a pausa de um filho sobe para o pai.
+  - O run do filho usa um ID determinístico: `<parent_run_id>/<call_id>` (aninhado em vários níveis vira `a/c1/c2`). O filho usa o mesmo checkpoint store do pai.
+  - Se o filho termina com `awaiting_approval`, a chamada de tool que delegou fica pendente no pai. O pai termina o passo atual e também retorna `awaiting_approval`.
+  - O `pending_approvals` do pai lista as pendências das folhas, cada uma com `run_id` (o run que tem a tool de fato, ex.: `a/c1`) e `call_id`. Aprovar ou negar sempre usa esse `run_id`. Não tem decisão no nível do pai.
+  - Ao retomar o pai, a chamada delegada pendente não roda o subagente de novo. Ela chama `Resume` no run do filho. Se o filho terminar, a saída dele vira o resultado da tool no pai. Se o filho ainda estiver esperando, o pai volta para `awaiting_approval` sem chamar o modelo.
+  - Orçamento: passos e tokens do filho continuam contando no orçamento do pai, inclusive entre pausas.
+  - SDKs: subagentes Python e TS rodam o filho pelo SDK. O SDK passa o ID determinístico ao filho e, se ele pausar, responde `tool.result` com `"pending": true` e `child_run_id`. A retomada segue a mesma regra.
+  - Testes extras: filho pausa → pai pausa com a pendência da folha; aprovar a folha e retomar o pai (a tool roda uma vez, o pai recebe a saída do filho); negar a folha; dois níveis de aninhamento; filho e tool comum pendentes no mesmo passo do pai.
 - **Tool sequences determinísticas:** uma tool da sequência que exige aprovação segue as mesmas regras. A pausa grava o progresso da sequência, que já é persistido hoje.
 
 ## Decisões deixadas para quem implementar
