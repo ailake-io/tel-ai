@@ -63,6 +63,8 @@ jobs:
       - name: Sustain concurrent PostgreSQL workflow load
         run: go test -run '^$' -bench '^BenchmarkPostgresWorkflowConcurrentWorkers$' -benchtime=2000x ./core
       - run: go vet ./...
+      - name: Verify go.mod is tidy
+        run: go mod tidy -diff
 
   benchmark-comparison:
     name: Compare Go, Python, and TypeScript baselines
