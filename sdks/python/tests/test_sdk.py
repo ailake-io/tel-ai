@@ -1,6 +1,5 @@
 import asyncio
 import json
-import json
 import os
 import tempfile
 import unittest
@@ -57,7 +56,9 @@ class SDKTests(unittest.TestCase):
                         return [("doc", "text", {"kind": "note"}, 0.99)]
                 return Cursor()
 
-        factory = lambda _dsn: Connection()
+        def factory(_dsn):
+            return Connection()
+
         room = PostgresProjectConversationStore("postgres://test", connection_factory=factory)
         room.ensure_schema()
         self.assertEqual(room.send("planner", "review this", "reviewer")["id"], 1)
