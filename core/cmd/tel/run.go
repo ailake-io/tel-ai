@@ -47,17 +47,18 @@ type stdioRunRequest struct {
 }
 
 type stdioProviderConfig struct {
-	Type         string                 `json:"type"`
-	Name         string                 `json:"name"`
-	BaseURL      string                 `json:"base_url"`
-	APIKeyEnv    string                 `json:"api_key_env,omitempty"`
-	Capabilities providers.Capabilities `json:"capabilities"`
-	Region       string                 `json:"region,omitempty"`
-	Project      string                 `json:"project,omitempty"`
-	Location     string                 `json:"location,omitempty"`
-	APIVersion   string                 `json:"api_version,omitempty"`
-	Model        string                 `json:"model,omitempty"`
-	Fallbacks    []stdioProviderConfig  `json:"fallbacks,omitempty"`
+	Type          string                 `json:"type"`
+	Name          string                 `json:"name"`
+	BaseURL       string                 `json:"base_url"`
+	APIKeyEnv     string                 `json:"api_key_env,omitempty"`
+	Capabilities  providers.Capabilities `json:"capabilities"`
+	Region        string                 `json:"region,omitempty"`
+	PromptCaching bool                   `json:"prompt_caching,omitempty"`
+	Project       string                 `json:"project,omitempty"`
+	Location      string                 `json:"location,omitempty"`
+	APIVersion    string                 `json:"api_version,omitempty"`
+	Model         string                 `json:"model,omitempty"`
+	Fallbacks     []stdioProviderConfig  `json:"fallbacks,omitempty"`
 }
 
 type stdioTool struct {

@@ -107,7 +107,8 @@ func (p *Anthropic) Stream(ctx context.Context, request Request, emit func(Chunk
 		}
 		switch event.Type {
 		case "message_start":
-			result.Usage.InputTokens = event.Message.Usage.InputTokens
+			started := event.Message.Usage.usage()
+			result.Usage.InputTokens, result.Usage.CacheReadTokens, result.Usage.CacheWriteTokens = started.InputTokens, started.CacheReadTokens, started.CacheWriteTokens
 		case "content_block_start":
 			if event.ContentBlock.Type == "tool_use" {
 				toolCalls[event.Index] = &streamedAnthropicTool{
@@ -206,14 +207,15 @@ func encodeAnthropicRequest(request Request, streaming bool) ([]byte, error) {
 		Model: request.Model, MaxTokens: request.MaxOutputTokens, Stream: streaming,
 		Messages: make([]anthropicMessage, 0, len(request.Messages)),
 	}
+	system := ""
 	for index := 0; index < len(request.Messages); index++ {
 		message := request.Messages[index]
 		switch message.Role {
 		case "system":
-			if body.System == "" {
-				body.System = message.Content
+			if system == "" {
+				system = message.Content
 			} else if message.Content != "" {
-				body.System += "\n\n" + message.Content
+				system += "\n\n" + message.Content
 			}
 		case "user":
 			body.Messages = append(body.Messages, anthropicMessage{Role: "user", Content: []anthropicBlock{{Type: "text", Text: message.Content}}})
@@ -246,7 +248,23 @@ func encodeAnthropicRequest(request Request, streaming bool) ([]byte, error) {
 		}
 	}
 	for _, tool := range request.Tools {
-		body.Tools = append(body.Tools, anthropicTool(tool))
+		body.Tools = append(body.Tools, anthropicTool{Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema})
+	}
+	// Prompt caching: the agent loop resends instructions, tools and the
+	// growing transcript every step, so mark the end of each stable prefix.
+	// Prefixes below the model's minimum cacheable size are ignored by the API.
+	ephemeral := &anthropicCacheControl{Type: "ephemeral"}
+	if system != "" {
+		body.System = []anthropicBlock{{Type: "text", Text: system, CacheControl: ephemeral}}
+	}
+	if len(body.Tools) > 0 {
+		body.Tools[len(body.Tools)-1].CacheControl = ephemeral
+	}
+	if n := len(body.Messages); n > 0 {
+		last := body.Messages[n-1].Content
+		if len(last) > 0 {
+			last[len(last)-1].CacheControl = ephemeral
+		}
 	}
 	if len(request.OutputSchema) > 0 {
 		body.OutputConfig = &anthropicOutputConfig{Format: anthropicOutputFormat{Type: "json_schema", Schema: request.OutputSchema}}
@@ -264,7 +282,7 @@ func encodeAnthropicRequest(request Request, streaming bool) ([]byte, error) {
 type anthropicRequest struct {
 	Model        string                 `json:"model"`
 	MaxTokens    uint32                 `json:"max_tokens"`
-	System       string                 `json:"system,omitempty"`
+	System       []anthropicBlock       `json:"system,omitempty"`
 	Messages     []anthropicMessage     `json:"messages"`
 	Tools        []anthropicTool        `json:"tools,omitempty"`
 	OutputConfig *anthropicOutputConfig `json:"output_config,omitempty"`
@@ -285,12 +303,31 @@ type anthropicBlock struct {
 	Name      string          `json:"name,omitempty"`
 	Input     json.RawMessage `json:"input,omitempty"`
 	ToolUseID string          `json:"tool_use_id,omitempty"`
+
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicUsage struct {
+	InputTokens              uint32 `json:"input_tokens"`
+	OutputTokens             uint32 `json:"output_tokens"`
+	CacheReadInputTokens     uint32 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens uint32 `json:"cache_creation_input_tokens"`
+}
+
+func (u anthropicUsage) usage() Usage {
+	return Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, CacheReadTokens: u.CacheReadInputTokens, CacheWriteTokens: u.CacheCreationInputTokens}
 }
 
 type anthropicTool struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	InputSchema json.RawMessage `json:"input_schema"`
+
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 type anthropicOutputConfig struct {
@@ -305,16 +342,13 @@ type anthropicOutputFormat struct {
 type anthropicResponse struct {
 	Content    []anthropicBlock `json:"content"`
 	StopReason string           `json:"stop_reason"`
-	Usage      struct {
-		InputTokens  uint32 `json:"input_tokens"`
-		OutputTokens uint32 `json:"output_tokens"`
-	} `json:"usage"`
+	Usage      anthropicUsage   `json:"usage"`
 }
 
 func (response anthropicResponse) response() Response {
 	result := Response{
 		StopReason: response.StopReason,
-		Usage:      Usage{InputTokens: response.Usage.InputTokens, OutputTokens: response.Usage.OutputTokens},
+		Usage:      response.Usage.usage(),
 	}
 	for _, block := range response.Content {
 		switch block.Type {
@@ -335,9 +369,7 @@ type anthropicStreamEvent struct {
 	Type    string `json:"type"`
 	Index   int    `json:"index"`
 	Message struct {
-		Usage struct {
-			InputTokens uint32 `json:"input_tokens"`
-		} `json:"usage"`
+		Usage anthropicUsage `json:"usage"`
 	} `json:"message"`
 	ContentBlock struct {
 		Type  string          `json:"type"`

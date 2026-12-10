@@ -60,6 +60,10 @@ type ToolCall struct {
 type Usage struct {
 	InputTokens  uint32 `json:"input_tokens"`
 	OutputTokens uint32 `json:"output_tokens"`
+	// Prompt-cache accounting, when the provider reports it. InputTokens
+	// excludes these for providers (Anthropic, Bedrock) that bill them apart.
+	CacheReadTokens  uint32 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens uint32 `json:"cache_write_tokens,omitempty"`
 }
 
 type Response struct {

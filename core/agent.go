@@ -372,7 +372,11 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 	if control != nil {
 		totalSteps, totalInputTokens, totalOutputTokens := control.totals()
 		result.Steps = totalSteps - baseSteps
-		result.Usage = providers.Usage{InputTokens: totalInputTokens - baseInputTokens, OutputTokens: totalOutputTokens - baseOutputTokens}
+		// ponytail: cache tokens cover this agent only, not delegated children.
+		result.Usage = providers.Usage{
+			InputTokens: totalInputTokens - baseInputTokens, OutputTokens: totalOutputTokens - baseOutputTokens,
+			CacheReadTokens: result.Usage.CacheReadTokens, CacheWriteTokens: result.Usage.CacheWriteTokens,
+		}
 	}
 	paused := runErr == nil && result.StopReason == StopAwaitingApproval
 	if runErr == nil && !paused && threadID != "" && a.config.Memory != nil {
@@ -650,6 +654,8 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			return a.fail(result, onEvent, err)
 		}
 		result.Usage.InputTokens += response.Usage.InputTokens
+		result.Usage.CacheReadTokens += response.Usage.CacheReadTokens
+		result.Usage.CacheWriteTokens += response.Usage.CacheWriteTokens
 		if control, ok := budgeted.Context().Value(runControlKey{}).(*runControl); ok {
 			if err := control.consumeUsage(response.Usage.InputTokens, response.Usage.OutputTokens); err != nil {
 				result.Usage.OutputTokens += response.Usage.OutputTokens

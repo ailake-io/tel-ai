@@ -18,8 +18,15 @@ import (
 type BedrockConfig struct {
 	Region string
 	Client *bedrockruntime.Client
+	// PromptCaching adds Converse cache points after the system prompt, the
+	// tools and the transcript. Enable it only for models that support
+	// prompt caching; Bedrock rejects cache points on other models.
+	PromptCaching bool
 }
-type Bedrock struct{ client *bedrockruntime.Client }
+type Bedrock struct {
+	client        *bedrockruntime.Client
+	promptCaching bool
+}
 
 func NewBedrock(ctx context.Context, c BedrockConfig) (*Bedrock, error) {
 	client := c.Client
@@ -34,7 +41,7 @@ func NewBedrock(ctx context.Context, c BedrockConfig) (*Bedrock, error) {
 		}
 		client = bedrockruntime.NewFromConfig(cfg)
 	}
-	return &Bedrock{client: client}, nil
+	return &Bedrock{client: client, promptCaching: c.PromptCaching}, nil
 }
 func (p *Bedrock) Name() string { return "bedrock" }
 func (p *Bedrock) Capabilities(string) Capabilities {
@@ -49,7 +56,7 @@ func (p *Bedrock) Generate(ctx context.Context, r Request) (Response, error) {
 	if err != nil {
 		return Response{}, fmt.Errorf("Bedrock Converse: %w", err)
 	}
-	out := Response{Usage: Usage{InputTokens: uint32(aws.ToInt32(result.Usage.InputTokens)), OutputTokens: uint32(aws.ToInt32(result.Usage.OutputTokens))}, StopReason: string(result.StopReason)}
+	out := Response{Usage: bedrockUsage(result.Usage), StopReason: string(result.StopReason)}
 	outputMessage, ok := result.Output.(*types.ConverseOutputMemberMessage)
 	if !ok {
 		return Response{}, errors.New("Bedrock returned no message output")
@@ -128,7 +135,7 @@ func consumeBedrockStreamEvent(event types.ConverseStreamOutput, out *Response, 
 		out.StopReason = string(e.Value.StopReason)
 	case *types.ConverseStreamOutputMemberMetadata:
 		if e.Value.Usage != nil {
-			out.Usage = Usage{InputTokens: uint32(aws.ToInt32(e.Value.Usage.InputTokens)), OutputTokens: uint32(aws.ToInt32(e.Value.Usage.OutputTokens))}
+			out.Usage = bedrockUsage(e.Value.Usage)
 		}
 	}
 	return nil
@@ -158,6 +165,16 @@ func finishBedrockStream(out Response, tools map[uint32]*streamTool) (Response, 
 type streamTool struct {
 	call      ToolCall
 	arguments strings.Builder
+}
+
+func bedrockUsage(u *types.TokenUsage) Usage {
+	if u == nil {
+		return Usage{}
+	}
+	return Usage{
+		InputTokens: uint32(aws.ToInt32(u.InputTokens)), OutputTokens: uint32(aws.ToInt32(u.OutputTokens)),
+		CacheReadTokens: uint32(aws.ToInt32(u.CacheReadInputTokens)), CacheWriteTokens: uint32(aws.ToInt32(u.CacheWriteInputTokens)),
+	}
 }
 
 func (p *Bedrock) input(r Request) (*bedrockruntime.ConverseInput, error) {
@@ -221,6 +238,18 @@ func (p *Bedrock) input(r Request) (*bedrockruntime.ConverseInput, error) {
 			specs[i] = &types.ToolMemberToolSpec{Value: types.ToolSpecification{Name: aws.String(t.Name), Description: aws.String(t.Description), InputSchema: &types.ToolInputSchemaMemberJson{Value: document.NewLazyDocument(schema)}}}
 		}
 		input.ToolConfig = &types.ToolConfiguration{Tools: specs}
+	}
+	if p.promptCaching {
+		cachePoint := types.CachePointBlock{Type: types.CachePointTypeDefault}
+		if len(input.System) > 0 {
+			input.System = append(input.System, &types.SystemContentBlockMemberCachePoint{Value: cachePoint})
+		}
+		if input.ToolConfig != nil {
+			input.ToolConfig.Tools = append(input.ToolConfig.Tools, &types.ToolMemberCachePoint{Value: cachePoint})
+		}
+		if n := len(input.Messages); n > 0 {
+			input.Messages[n-1].Content = append(input.Messages[n-1].Content, &types.ContentBlockMemberCachePoint{Value: cachePoint})
+		}
 	}
 	return input, nil
 }

@@ -55,17 +55,18 @@ func (raw *configJSON) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type agentFileProvider struct {
-	Type         string                 `json:"type" yaml:"type"`
-	Name         string                 `json:"name,omitempty" yaml:"name,omitempty"`
-	BaseURL      string                 `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	APIKeyEnv    string                 `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	Capabilities providers.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
-	Region       string                 `json:"region,omitempty" yaml:"region,omitempty"`
-	Project      string                 `json:"project,omitempty" yaml:"project,omitempty"`
-	Location     string                 `json:"location,omitempty" yaml:"location,omitempty"`
-	APIVersion   string                 `json:"api_version,omitempty" yaml:"api_version,omitempty"`
-	Fallbacks    []agentFileProvider    `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
-	Model        string                 `json:"model,omitempty" yaml:"model,omitempty"`
+	Type          string                 `json:"type" yaml:"type"`
+	Name          string                 `json:"name,omitempty" yaml:"name,omitempty"`
+	BaseURL       string                 `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv     string                 `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Capabilities  providers.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
+	Region        string                 `json:"region,omitempty" yaml:"region,omitempty"`
+	PromptCaching bool                   `json:"prompt_caching,omitempty" yaml:"prompt_caching,omitempty"`
+	Project       string                 `json:"project,omitempty" yaml:"project,omitempty"`
+	Location      string                 `json:"location,omitempty" yaml:"location,omitempty"`
+	APIVersion    string                 `json:"api_version,omitempty" yaml:"api_version,omitempty"`
+	Fallbacks     []agentFileProvider    `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
+	Model         string                 `json:"model,omitempty" yaml:"model,omitempty"`
 }
 
 func runConfiguredAgent(args []string) error {
@@ -186,7 +187,7 @@ func stdioProviderConfigFromFile(config agentFileProvider) stdioProviderConfig {
 		Type: config.Type, Name: config.Name, BaseURL: config.BaseURL,
 		APIKeyEnv: config.APIKeyEnv, Capabilities: config.Capabilities,
 		Region: config.Region, Project: config.Project, Location: config.Location,
-		APIVersion: config.APIVersion, Model: config.Model,
+		APIVersion: config.APIVersion, Model: config.Model, PromptCaching: config.PromptCaching,
 	}
 	for _, fallback := range config.Fallbacks {
 		result.Fallbacks = append(result.Fallbacks, stdioProviderConfigFromFile(fallback))
