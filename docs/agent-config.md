@@ -40,10 +40,13 @@ O bundle contém um manifesto `tel.bundle.json` com versão, caminhos, tamanhos 
 | `provider.fallbacks` | não | Lista ordenada de providers de fallback; cada item pode definir um `model` específico. |
 | `provider.capabilities` | não | Capacidades do endpoint OpenAI-compatible: `streaming`, `tool_calling`, `structured_output` e `vision`. |
 | `provider.region`, `project`, `location`, `api_version` | depende | Parâmetros dos adapters Bedrock, Vertex e Azure OpenAI. |
+| `provider.prompt_caching` | não | Bedrock: adiciona cache points após instruções, tools e histórico. Ative só para modelos com prompt caching. No Anthropic o cache é sempre ativo. |
 | `max_steps` | não | Limite de passos; padrão `5`. |
 | `max_output_tokens` | não | Limite de tokens de saída; padrão `1024`. |
 | `timeout_millis` | não | Timeout; padrão `60000`. |
 | `max_parallel_tools` | não | Limite de concorrência de tools; padrão `8`. |
+| `max_tool_result_bytes` | não | Tamanho máximo de cada resultado de tool mantido no histórico; padrão `32768`. Acima disso o resultado vira um JSON com o início do conteúdo, `truncated: true` e `omitted_bytes`. |
+| `max_context_tokens` | não | Limite estimado (bytes/4) do histórico enviado a cada passo. Acima dele, os resultados de tools mais antigos viram um resumo curto; os do último passo ficam intactos. Desligado por padrão. |
 | `max_retries`, `retry_initial_millis`, `retry_max_millis` | não | Retry limitado de falhas transitórias; até `9` retries. |
 | `stream` | não | Habilita streaming quando o adapter declara suporte. |
 | `temperature` | não | Temperatura entre `0` e `2`. |

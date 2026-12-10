@@ -7,6 +7,12 @@ Mudanças relevantes do tel-ai. O formato segue [Keep a Changelog](https://keepa
 Primeira versão pública (`0.1.0`).
 
 ### Adicionado
+- Cache de prompt no Anthropic (sempre ativo) e no Bedrock (`provider.prompt_caching`); `usage` informa `cache_read_tokens` e `cache_write_tokens`.
+- `max_tool_result_bytes` (padrão 32 KiB) limita cada resultado de tool mantido no histórico.
+- `max_context_tokens` troca resultados de tools antigos por um resumo quando o histórico passa do limite.
+- Uma rodada de correção para saída estruturada inválida; tool desconhecida volta ao modelo como erro em vez de encerrar o run.
+- Eval opcional com provider real (`TestEvalRealProvider`).
+- Uma gravação de checkpoint a menos por passo.
 - Aprovação humana durável de tools: o callback de aprovação pode retornar pending; o run pausa com `awaiting_approval`, a decisão é registrada com `approve`/`deny` ou `tel approval`, e `resume` continua do ponto exato, inclusive quando a pendência está dentro de um subagente.
 
 - Engine Go com loop de agente, tools locais concorrentes, limites de passos, tokens e tempo, eventos e streaming.

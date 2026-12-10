@@ -16,7 +16,15 @@ Exemplos: [`agent_basico.py`](../examples/python/agent_basico.py), [`agent-basic
 
 Para executar um agente sem tools a partir de um arquivo YAML/JSON, use `tel run --config caminho/agent.yaml --input "..."`. A lista de campos, validação e exemplos estão no [guia de configuração declarativa](agent-config.md). Tools executáveis continuam definidas no código da aplicação.
 
-`max_steps`, `max_output_tokens`, `timeout` e `max_parallel_tools` limitam uma execução. Defina esses valores conforme o custo e o tempo máximo aceitáveis para cada tarefa. As chamadas de tools devem validar entradas e tratar efeitos externos como operações reais da aplicação.
+`max_steps`, `max_output_tokens`, `timeout` e `max_parallel_tools` limitam uma execução.
+
+### Custo de tokens
+
+- **Cache de prompt:** no Anthropic, instruções, tools e histórico são marcados para cache a cada passo, então o prefixo repetido é cobrado como leitura de cache. No Bedrock, ative com `provider.prompt_caching` em modelos compatíveis. `usage` traz `cache_read_tokens` e `cache_write_tokens`.
+- **Resultados de tools:** cada resultado é limitado a `max_tool_result_bytes` (padrão 32 KiB), porque é reenviado em todos os passos seguintes.
+- **Orçamento de contexto:** `max_context_tokens` troca os resultados de tools mais antigos por um resumo quando o histórico passa do limite.
+- **Correção pelo modelo:** uma saída estruturada inválida (JSON inválido ou campo `required` ausente) recebe uma rodada de correção antes de falhar, e uma chamada a uma tool inexistente volta ao modelo como erro com a lista de tools disponíveis.
+- **Eval com provider real:** `TEL_EVAL_PROVIDER=anthropic|openai|bedrock TEL_EVAL_MODEL=<modelo> go test -run TestEvalRealProvider -v ./core` mede acerto, passos e tokens em cinco tarefas fixas. Defina esses valores conforme o custo e o tempo máximo aceitáveis para cada tarefa. As chamadas de tools devem validar entradas e tratar efeitos externos como operações reais da aplicação.
 
 ## Providers
 

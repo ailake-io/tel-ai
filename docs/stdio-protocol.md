@@ -17,6 +17,8 @@ O SDK escreve uma linha com estes campos:
   "max_output_tokens": 1024,
   "timeout_millis": 60000,
   "max_parallel_tools": 8,
+  "max_tool_result_bytes": 32768,
+  "max_context_tokens": 100000,
   "max_delegation_depth": 2,
   "max_retries": 2,
   "retry_initial_millis": 100,
