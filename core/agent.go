@@ -41,22 +41,25 @@ type ToolSequenceStep struct {
 type ToolApprovalFunc func(context.Context, Tool, json.RawMessage) (bool, error)
 
 type AgentConfig struct {
-	Name               string
-	Model              string
-	Provider           providers.Provider
-	FallbackProviders  []providers.Provider
-	Fallbacks          []providers.FallbackConfig
-	RetryPolicy        providers.RetryPolicy
-	Instructions       string
-	Tools              []Tool
-	RequiredTools      []string
-	ToolSequence       []ToolSequenceStep
-	Skills             []Skill
-	OutputSchema       json.RawMessage
-	MaxSteps           uint32
-	MaxOutputTokens    uint32
-	Timeout            time.Duration
-	MaxParallelTools   uint32
+	Name              string
+	Model             string
+	Provider          providers.Provider
+	FallbackProviders []providers.Provider
+	Fallbacks         []providers.FallbackConfig
+	RetryPolicy       providers.RetryPolicy
+	Instructions      string
+	Tools             []Tool
+	RequiredTools     []string
+	ToolSequence      []ToolSequenceStep
+	Skills            []Skill
+	OutputSchema      json.RawMessage
+	MaxSteps          uint32
+	MaxOutputTokens   uint32
+	Timeout           time.Duration
+	MaxParallelTools  uint32
+	// MaxToolResultBytes caps each tool result kept in the transcript, which
+	// is resent on every later step. Zero means DefaultMaxToolResultBytes.
+	MaxToolResultBytes uint32
 	MaxDelegationDepth uint32
 	Temperature        *float64
 	Stream             bool
@@ -101,6 +104,9 @@ type Event struct {
 func NewAgent(config AgentConfig) (*Agent, error) {
 	if config.Provider == nil || config.Model == "" || config.MaxSteps == 0 || config.MaxOutputTokens == 0 || config.Timeout <= 0 {
 		return nil, fmt.Errorf("%w: provider, model, max steps, output-token limit, and timeout are required", ErrInvalidAgent)
+	}
+	if config.MaxToolResultBytes == 0 {
+		config.MaxToolResultBytes = DefaultMaxToolResultBytes
 	}
 	if len(config.FallbackProviders) > 0 || len(config.Fallbacks) > 0 {
 		fallbacks := append([]providers.FallbackConfig(nil), config.Fallbacks...)

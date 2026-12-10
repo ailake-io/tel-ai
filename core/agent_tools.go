@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tel-ai/tel/core/providers"
 )
@@ -170,7 +171,7 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 					output, _ = json.Marshal(string(output))
 				}
 			}
-			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: string(output)}
+			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: truncateToolResult(output, a.config.MaxToolResultBytes)}
 			if checkpoint != nil {
 				checkpointMu.Lock()
 				if checkpoint.CompletedToolMessages == nil {
@@ -209,4 +210,26 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 		return nil, pending, nil
 	}
 	return messages, nil, nil
+}
+
+// DefaultMaxToolResultBytes bounds a tool result when AgentConfig leaves it unset.
+const DefaultMaxToolResultBytes = 32 << 10
+
+// truncateToolResult keeps oversized results valid JSON and tells the model
+// how much was cut, so it can ask for a narrower query instead of guessing.
+func truncateToolResult(output []byte, limit uint32) string {
+	if limit == 0 || len(output) <= int(limit) {
+		return string(output)
+	}
+	cut := int(limit)
+	for cut > 0 && !utf8.RuneStart(output[cut]) {
+		cut--
+	}
+	encoded, _ := json.Marshal(map[string]any{
+		"truncated":     true,
+		"omitted_bytes": len(output) - cut,
+		"content":       string(output[:cut]),
+		"hint":          "result too large; request a narrower or paginated result",
+	})
+	return string(encoded)
 }
