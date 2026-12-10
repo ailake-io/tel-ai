@@ -16,7 +16,7 @@ import (
 // logs steps and tokens per task, so changes to prompts, caching or the loop
 // can be compared by accuracy and cost. It is skipped unless TEL_EVAL_PROVIDER
 // is set: anthropic (ANTHROPIC_API_KEY), openai (OPENAI_API_KEY), gemini
-// (GEMINI_API_KEY) or bedrock
+// (GEMINI_API_KEY), ollama (local, no key) or bedrock
 // (AWS credentials; TEL_EVAL_REGION). TEL_EVAL_MODEL picks the model.
 //
 //	TEL_EVAL_PROVIDER=bedrock TEL_EVAL_MODEL=<model-id> go test -run TestEvalRealProvider -v ./core
@@ -107,6 +107,11 @@ func evalProvider(t *testing.T, kind string) providers.Provider {
 		provider, err = providers.NewOpenAICompatible(providers.CompatibleConfig{
 			Name: "openai", BaseURL: "https://api.openai.com/v1", APIKey: os.Getenv("OPENAI_API_KEY"),
 			Capabilities: providers.Capabilities{Streaming: true, ToolCalling: true, StructuredOutput: true},
+		})
+	case "ollama":
+		provider, err = providers.NewOpenAICompatible(providers.CompatibleConfig{
+			Name: "ollama", BaseURL: "http://localhost:11434/v1",
+			Capabilities: providers.Capabilities{ToolCalling: true, StructuredOutput: true},
 		})
 	case "gemini":
 		provider, err = providers.NewGeminiInteractions(providers.GeminiConfig{APIKey: os.Getenv("GEMINI_API_KEY")})
