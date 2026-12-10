@@ -24,7 +24,7 @@ Para executar um agente sem tools a partir de um arquivo YAML/JSON, use `tel run
 - **Resultados de tools:** cada resultado é limitado a `max_tool_result_bytes` (padrão 32 KiB), porque é reenviado em todos os passos seguintes.
 - **Orçamento de contexto:** `max_context_tokens` troca os resultados de tools mais antigos por um resumo quando o histórico passa do limite.
 - **Correção pelo modelo:** uma saída estruturada inválida (JSON inválido ou campo `required` ausente) recebe uma rodada de correção antes de falhar, e uma chamada a uma tool inexistente volta ao modelo como erro com a lista de tools disponíveis.
-- **Eval com provider real:** `TEL_EVAL_PROVIDER=anthropic|openai|bedrock TEL_EVAL_MODEL=<modelo> go test -run TestEvalRealProvider -v ./core` mede acerto, passos e tokens em cinco tarefas fixas. Defina esses valores conforme o custo e o tempo máximo aceitáveis para cada tarefa. As chamadas de tools devem validar entradas e tratar efeitos externos como operações reais da aplicação.
+- **Eval com provider real:** `TEL_EVAL_PROVIDER=anthropic|openai|gemini|bedrock TEL_EVAL_MODEL=<modelo> go test -run TestEvalRealProvider -v ./core` mede acerto, passos e tokens em cinco tarefas fixas. Defina esses valores conforme o custo e o tempo máximo aceitáveis para cada tarefa. As chamadas de tools devem validar entradas e tratar efeitos externos como operações reais da aplicação.
 
 ## Providers
 

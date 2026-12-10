@@ -15,7 +15,8 @@ import (
 // TestEvalRealProvider runs a small fixed task set against a real model and
 // logs steps and tokens per task, so changes to prompts, caching or the loop
 // can be compared by accuracy and cost. It is skipped unless TEL_EVAL_PROVIDER
-// is set: anthropic (ANTHROPIC_API_KEY), openai (OPENAI_API_KEY) or bedrock
+// is set: anthropic (ANTHROPIC_API_KEY), openai (OPENAI_API_KEY), gemini
+// (GEMINI_API_KEY) or bedrock
 // (AWS credentials; TEL_EVAL_REGION). TEL_EVAL_MODEL picks the model.
 //
 //	TEL_EVAL_PROVIDER=bedrock TEL_EVAL_MODEL=<model-id> go test -run TestEvalRealProvider -v ./core
@@ -70,7 +71,8 @@ func TestEvalRealProvider(t *testing.T) {
 		agent, err := NewAgent(AgentConfig{
 			Provider: provider, Model: model, Instructions: "You are a precise assistant. Use tools when they help. Be brief.",
 			Tools: task.tools, OutputSchema: task.schema, MaxSteps: 5, MaxOutputTokens: 1024,
-			Timeout: time.Minute, MaxParallelTools: 4,
+			Timeout: 3 * time.Minute, MaxParallelTools: 4,
+			RetryPolicy: providers.RetryPolicy{MaxAttempts: 3, InitialBackoff: 5 * time.Second, MaxBackoff: 20 * time.Second},
 		})
 		if err != nil {
 			t.Fatalf("%s: %v", task.name, err)
@@ -106,6 +108,8 @@ func evalProvider(t *testing.T, kind string) providers.Provider {
 			Name: "openai", BaseURL: "https://api.openai.com/v1", APIKey: os.Getenv("OPENAI_API_KEY"),
 			Capabilities: providers.Capabilities{Streaming: true, ToolCalling: true, StructuredOutput: true},
 		})
+	case "gemini":
+		provider, err = providers.NewGeminiInteractions(providers.GeminiConfig{APIKey: os.Getenv("GEMINI_API_KEY")})
 	case "bedrock":
 		provider, err = providers.NewBedrock(context.Background(), providers.BedrockConfig{Region: os.Getenv("TEL_EVAL_REGION"), PromptCaching: os.Getenv("TEL_EVAL_PROMPT_CACHING") == "1"})
 	default:
@@ -114,5 +118,24 @@ func evalProvider(t *testing.T, kind string) providers.Provider {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if interval, err := time.ParseDuration(os.Getenv("TEL_EVAL_MIN_INTERVAL")); err == nil && interval > 0 {
+		return &pacedProvider{Provider: provider, interval: interval}
+	}
 	return provider
+}
+
+// pacedProvider spaces requests so free tiers with low per-minute quotas
+// are not exceeded (TEL_EVAL_MIN_INTERVAL, e.g. 6s).
+type pacedProvider struct {
+	providers.Provider
+	interval time.Duration
+	last     time.Time
+}
+
+func (p *pacedProvider) Generate(ctx context.Context, request providers.Request) (providers.Response, error) {
+	if wait := time.Until(p.last.Add(p.interval)); wait > 0 {
+		time.Sleep(wait)
+	}
+	p.last = time.Now()
+	return p.Provider.Generate(ctx, request)
 }

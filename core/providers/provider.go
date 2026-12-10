@@ -55,6 +55,9 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments json.RawMessage
+	// Signature is opaque provider state that must be sent back with the
+	// call on the next turn (Gemini thought signatures).
+	Signature string `json:",omitempty"`
 }
 
 type Usage struct {

@@ -90,6 +90,7 @@ func (p *GeminiInteractions) Stream(ctx context.Context, request Request, emit f
 	}
 	result := Response{}
 	toolCalls := make(map[uint32]*streamedGeminiTool)
+	signature := ""
 	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(make([]byte, 4096), 4<<20)
 	var data strings.Builder
@@ -113,9 +114,10 @@ func (p *GeminiInteractions) Stream(ctx context.Context, request Request, emit f
 		case "step.start":
 			if event.Step.Type == "function_call" {
 				toolCalls[event.Index] = &streamedGeminiTool{
-					call:        ToolCall{ID: event.Step.ID, Name: event.Step.Name},
+					call:        ToolCall{ID: event.Step.ID, Name: event.Step.Name, Signature: signature},
 					initialArgs: event.Step.Arguments,
 				}
+				signature = ""
 			}
 		case "step.delta":
 			switch event.Delta.Type {
@@ -124,6 +126,8 @@ func (p *GeminiInteractions) Stream(ctx context.Context, request Request, emit f
 				if err := emit(Chunk{TextDelta: event.Delta.Text}); err != nil {
 					return err
 				}
+			case "thought_signature":
+				signature = event.Delta.Signature
 			case "arguments_delta":
 				if call := toolCalls[event.Index]; call != nil {
 					call.arguments.WriteString(event.Delta.Arguments)
@@ -137,6 +141,8 @@ func (p *GeminiInteractions) Stream(ctx context.Context, request Request, emit f
 			result.Usage = Usage{
 				InputTokens:  event.Interaction.Usage.TotalInputTokens,
 				OutputTokens: event.Interaction.Usage.TotalOutputTokens,
+
+				CacheReadTokens: event.Interaction.Usage.TotalCachedTokens,
 			}
 		case "error":
 			return fmt.Errorf("provider %q stream error: %s", p.Name(), event.Error.Message)
@@ -241,6 +247,9 @@ func encodeGeminiRequest(request Request, streaming bool) ([]byte, error) {
 				if err := json.Unmarshal(arguments, &decodedArguments); err != nil {
 					return nil, fmt.Errorf("decode tool arguments for %q: %w", call.Name, err)
 				}
+				if call.Signature != "" {
+					body.Input = append(body.Input, map[string]any{"type": "thought", "signature": call.Signature})
+				}
 				body.Input = append(body.Input, map[string]any{
 					"type": "function_call", "id": call.ID, "name": call.Name, "arguments": decodedArguments,
 				})
@@ -313,12 +322,14 @@ type geminiInteractionResponse struct {
 	Usage      struct {
 		TotalInputTokens  uint32 `json:"total_input_tokens"`
 		TotalOutputTokens uint32 `json:"total_output_tokens"`
+		TotalCachedTokens uint32 `json:"total_cached_tokens"`
 	} `json:"usage"`
 	Steps []struct {
 		Type      string          `json:"type"`
 		ID        string          `json:"id"`
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		Signature string          `json:"signature"`
 		Content   []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -333,10 +344,13 @@ type geminiInteractionResponse struct {
 func (response geminiInteractionResponse) response() Response {
 	result := Response{
 		Text: response.OutputText, StopReason: response.Status,
-		Usage: Usage{InputTokens: response.Usage.TotalInputTokens, OutputTokens: response.Usage.TotalOutputTokens},
+		Usage: Usage{InputTokens: response.Usage.TotalInputTokens, OutputTokens: response.Usage.TotalOutputTokens, CacheReadTokens: response.Usage.TotalCachedTokens},
 	}
+	signature := ""
 	for _, step := range response.Steps {
 		switch step.Type {
+		case "thought":
+			signature = step.Signature
 		case "model_output":
 			if result.Text == "" {
 				for _, block := range step.Content {
@@ -350,7 +364,8 @@ func (response geminiInteractionResponse) response() Response {
 			if len(arguments) == 0 || string(arguments) == "null" {
 				arguments = json.RawMessage(`{}`)
 			}
-			result.ToolCalls = append(result.ToolCalls, ToolCall{ID: step.ID, Name: step.Name, Arguments: arguments})
+			result.ToolCalls = append(result.ToolCalls, ToolCall{ID: step.ID, Name: step.Name, Arguments: arguments, Signature: signature})
+			signature = ""
 		}
 	}
 	return result
@@ -369,12 +384,14 @@ type geminiStreamEvent struct {
 		Type      string `json:"type"`
 		Text      string `json:"text"`
 		Arguments string `json:"arguments"`
+		Signature string `json:"signature"`
 	} `json:"delta"`
 	Interaction struct {
 		Status string `json:"status"`
 		Usage  struct {
 			TotalInputTokens  uint32 `json:"total_input_tokens"`
 			TotalOutputTokens uint32 `json:"total_output_tokens"`
+			TotalCachedTokens uint32 `json:"total_cached_tokens"`
 		} `json:"usage"`
 	} `json:"interaction"`
 	Error struct {

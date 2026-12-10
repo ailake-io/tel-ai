@@ -11,7 +11,10 @@ Primeira versão pública (`0.1.0`).
 - `max_tool_result_bytes` (padrão 32 KiB) limita cada resultado de tool mantido no histórico.
 - `max_context_tokens` troca resultados de tools antigos por um resumo quando o histórico passa do limite.
 - Uma rodada de correção para saída estruturada inválida; tool desconhecida volta ao modelo como erro em vez de encerrar o run.
-- Eval opcional com provider real (`TestEvalRealProvider`).
+- Eval opcional com provider real (`TestEvalRealProvider`), com `gemini` e espaçamento `TEL_EVAL_MIN_INTERVAL` para camadas free.
+
+### Corrigido
+- Gemini 3.x com tools: a `thought_signature` das function calls agora volta no turno seguinte; antes a segunda chamada falhava com HTTP 400. `total_cached_tokens` vira `cache_read_tokens`.
 - Uma gravação de checkpoint a menos por passo.
 - Aprovação humana durável de tools: o callback de aprovação pode retornar pending; o run pausa com `awaiting_approval`, a decisão é registrada com `approve`/`deny` ou `tel approval`, e `resume` continua do ponto exato, inclusive quando a pendência está dentro de um subagente.
 
