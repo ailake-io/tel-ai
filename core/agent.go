@@ -750,9 +750,9 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			checkpoint.PendingToolCalls = nil
 			checkpoint.CompletedToolMessages = nil
 			checkpoint.ApprovalRequests = nil
-			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
-				return a.fail(result, onEvent, fmt.Errorf("persist completed tools: %w", err))
-			}
+			// No save here: each tool result is already persisted, and the next
+			// step saves this state with the model response. A crash in between
+			// resumes from PendingToolCalls without re-running completed tools.
 		}
 		if len(missingAfterCalls) > 0 && noProgressRetries > 1 {
 			return a.fail(result, onEvent, fmt.Errorf("required tools remain missing after %d response(s) without progress: %s; used %d, maximum %d", noProgressRetries, strings.Join(missingAfterCalls, ", "), result.Steps, a.config.MaxSteps))
