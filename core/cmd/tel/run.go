@@ -32,6 +32,8 @@ type stdioRunRequest struct {
 	MaxOutputTokens    uint32                    `json:"max_output_tokens"`
 	TimeoutMillis      uint32                    `json:"timeout_millis"`
 	MaxParallelTools   uint32                    `json:"max_parallel_tools"`
+	MaxToolResultBytes uint32                    `json:"max_tool_result_bytes,omitempty"`
+	MaxContextTokens   uint32                    `json:"max_context_tokens,omitempty"`
 	MaxDelegationDepth uint32                    `json:"max_delegation_depth,omitempty"`
 	DelegationDepth    uint32                    `json:"delegation_depth,omitempty"`
 	MaxRetries         uint32                    `json:"max_retries,omitempty"`
@@ -47,17 +49,18 @@ type stdioRunRequest struct {
 }
 
 type stdioProviderConfig struct {
-	Type         string                 `json:"type"`
-	Name         string                 `json:"name"`
-	BaseURL      string                 `json:"base_url"`
-	APIKeyEnv    string                 `json:"api_key_env,omitempty"`
-	Capabilities providers.Capabilities `json:"capabilities"`
-	Region       string                 `json:"region,omitempty"`
-	Project      string                 `json:"project,omitempty"`
-	Location     string                 `json:"location,omitempty"`
-	APIVersion   string                 `json:"api_version,omitempty"`
-	Model        string                 `json:"model,omitempty"`
-	Fallbacks    []stdioProviderConfig  `json:"fallbacks,omitempty"`
+	Type          string                 `json:"type"`
+	Name          string                 `json:"name"`
+	BaseURL       string                 `json:"base_url"`
+	APIKeyEnv     string                 `json:"api_key_env,omitempty"`
+	Capabilities  providers.Capabilities `json:"capabilities"`
+	Region        string                 `json:"region,omitempty"`
+	PromptCaching bool                   `json:"prompt_caching,omitempty"`
+	Project       string                 `json:"project,omitempty"`
+	Location      string                 `json:"location,omitempty"`
+	APIVersion    string                 `json:"api_version,omitempty"`
+	Model         string                 `json:"model,omitempty"`
+	Fallbacks     []stdioProviderConfig  `json:"fallbacks,omitempty"`
 }
 
 type stdioTool struct {
@@ -169,7 +172,7 @@ func runStdio() error {
 		RequiredTools: request.RequiredTools, ToolSequence: request.ToolSequence,
 		OutputSchema: request.OutputSchema, MaxSteps: request.MaxSteps,
 		MaxOutputTokens: request.MaxOutputTokens, Timeout: time.Duration(request.TimeoutMillis) * time.Millisecond,
-		MaxParallelTools: request.MaxParallelTools, MaxDelegationDepth: request.MaxDelegationDepth,
+		MaxParallelTools: request.MaxParallelTools, MaxToolResultBytes: request.MaxToolResultBytes, MaxContextTokens: request.MaxContextTokens, MaxDelegationDepth: request.MaxDelegationDepth,
 		RetryPolicy: providers.RetryPolicy{
 			MaxAttempts:    request.MaxRetries + 1,
 			InitialBackoff: time.Duration(request.RetryInitialMillis) * time.Millisecond,

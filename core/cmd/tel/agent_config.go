@@ -31,6 +31,8 @@ type agentFileConfig struct {
 	MaxOutputTokens    uint32            `json:"max_output_tokens,omitempty" yaml:"max_output_tokens,omitempty"`
 	TimeoutMillis      uint32            `json:"timeout_millis,omitempty" yaml:"timeout_millis,omitempty"`
 	MaxParallelTools   uint32            `json:"max_parallel_tools,omitempty" yaml:"max_parallel_tools,omitempty"`
+	MaxToolResultBytes uint32            `json:"max_tool_result_bytes,omitempty" yaml:"max_tool_result_bytes,omitempty"`
+	MaxContextTokens   uint32            `json:"max_context_tokens,omitempty" yaml:"max_context_tokens,omitempty"`
 	MaxRetries         uint32            `json:"max_retries,omitempty" yaml:"max_retries,omitempty"`
 	RetryInitialMillis uint32            `json:"retry_initial_millis,omitempty" yaml:"retry_initial_millis,omitempty"`
 	RetryMaxMillis     uint32            `json:"retry_max_millis,omitempty" yaml:"retry_max_millis,omitempty"`
@@ -55,17 +57,18 @@ func (raw *configJSON) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type agentFileProvider struct {
-	Type         string                 `json:"type" yaml:"type"`
-	Name         string                 `json:"name,omitempty" yaml:"name,omitempty"`
-	BaseURL      string                 `json:"base_url,omitempty" yaml:"base_url,omitempty"`
-	APIKeyEnv    string                 `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
-	Capabilities providers.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
-	Region       string                 `json:"region,omitempty" yaml:"region,omitempty"`
-	Project      string                 `json:"project,omitempty" yaml:"project,omitempty"`
-	Location     string                 `json:"location,omitempty" yaml:"location,omitempty"`
-	APIVersion   string                 `json:"api_version,omitempty" yaml:"api_version,omitempty"`
-	Fallbacks    []agentFileProvider    `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
-	Model        string                 `json:"model,omitempty" yaml:"model,omitempty"`
+	Type          string                 `json:"type" yaml:"type"`
+	Name          string                 `json:"name,omitempty" yaml:"name,omitempty"`
+	BaseURL       string                 `json:"base_url,omitempty" yaml:"base_url,omitempty"`
+	APIKeyEnv     string                 `json:"api_key_env,omitempty" yaml:"api_key_env,omitempty"`
+	Capabilities  providers.Capabilities `json:"capabilities,omitempty" yaml:"capabilities,omitempty"`
+	Region        string                 `json:"region,omitempty" yaml:"region,omitempty"`
+	PromptCaching bool                   `json:"prompt_caching,omitempty" yaml:"prompt_caching,omitempty"`
+	Project       string                 `json:"project,omitempty" yaml:"project,omitempty"`
+	Location      string                 `json:"location,omitempty" yaml:"location,omitempty"`
+	APIVersion    string                 `json:"api_version,omitempty" yaml:"api_version,omitempty"`
+	Fallbacks     []agentFileProvider    `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
+	Model         string                 `json:"model,omitempty" yaml:"model,omitempty"`
 }
 
 func runConfiguredAgent(args []string) error {
@@ -144,7 +147,7 @@ func runConfiguredAgent(args []string) error {
 		Name: config.Name, Model: config.Model, Provider: provider, Instructions: config.Instructions,
 		MaxSteps: config.MaxSteps, MaxOutputTokens: config.MaxOutputTokens,
 		Timeout:          time.Duration(config.TimeoutMillis) * time.Millisecond,
-		MaxParallelTools: config.MaxParallelTools, Stream: config.Stream,
+		MaxParallelTools: config.MaxParallelTools, MaxToolResultBytes: config.MaxToolResultBytes, MaxContextTokens: config.MaxContextTokens, Stream: config.Stream,
 		Temperature: config.Temperature, OutputSchema: json.RawMessage(config.OutputSchema),
 		RetryPolicy: providers.RetryPolicy{
 			MaxAttempts:    config.MaxRetries + 1,
@@ -186,7 +189,7 @@ func stdioProviderConfigFromFile(config agentFileProvider) stdioProviderConfig {
 		Type: config.Type, Name: config.Name, BaseURL: config.BaseURL,
 		APIKeyEnv: config.APIKeyEnv, Capabilities: config.Capabilities,
 		Region: config.Region, Project: config.Project, Location: config.Location,
-		APIVersion: config.APIVersion, Model: config.Model,
+		APIVersion: config.APIVersion, Model: config.Model, PromptCaching: config.PromptCaching,
 	}
 	for _, fallback := range config.Fallbacks {
 		result.Fallbacks = append(result.Fallbacks, stdioProviderConfigFromFile(fallback))

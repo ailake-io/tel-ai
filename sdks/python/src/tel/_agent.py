@@ -66,6 +66,8 @@ class Agent:
         retry_max_backoff: float = 2.0,
         approve_tool: Callable[[dict[str, Any]], Any] | None = None,
         approval_timeout: float | timedelta | None = None,
+        max_tool_result_bytes: int | None = None,
+        max_context_tokens: int | None = None,
     ) -> None:
         if max_steps <= 0 or max_output_tokens <= 0 or max_parallel_tools <= 0 or timeout <= 0 or max_delegation_depth < 0 or not 0 <= max_retries <= 9 or retry_initial_backoff <= 0 or retry_max_backoff < retry_initial_backoff:
             raise ValueError("max_steps, max_output_tokens, max_parallel_tools, and timeout must be positive")
@@ -116,6 +118,12 @@ class Agent:
         self.max_output_tokens = max_output_tokens
         self.timeout = timeout
         self.max_parallel_tools = max_parallel_tools
+        if max_tool_result_bytes is not None and max_tool_result_bytes <= 0:
+            raise ValueError("max_tool_result_bytes must be positive")
+        self.max_tool_result_bytes = max_tool_result_bytes
+        if max_context_tokens is not None and max_context_tokens <= 0:
+            raise ValueError("max_context_tokens must be positive")
+        self.max_context_tokens = max_context_tokens
         self.stream = stream
         self.max_delegation_depth = max_delegation_depth
         self.max_retries = max_retries
@@ -225,6 +233,8 @@ class Agent:
             "max_output_tokens": run_max_output_tokens,
             "timeout_millis": max(1, int(self.timeout * 1000)),
             "max_parallel_tools": self.max_parallel_tools,
+            **({"max_tool_result_bytes": self.max_tool_result_bytes} if self.max_tool_result_bytes else {}),
+            **({"max_context_tokens": self.max_context_tokens} if self.max_context_tokens else {}),
             "stream": self.stream,
             "history": history or [],
             "max_delegation_depth": max_delegation_depth if max_delegation_depth is not None else self.max_delegation_depth,

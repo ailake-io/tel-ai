@@ -70,7 +70,7 @@ func newProvider(config stdioProviderConfig, apiKey string) (providers.Provider,
 			BaseURL: config.BaseURL, APIKey: apiKey,
 		})
 	case "bedrock":
-		return providers.NewBedrock(context.Background(), providers.BedrockConfig{Region: config.Region})
+		return providers.NewBedrock(context.Background(), providers.BedrockConfig{Region: config.Region, PromptCaching: config.PromptCaching})
 	case "vertex":
 		return providers.NewVertex(context.Background(), providers.VertexConfig{Project: config.Project, Location: config.Location, BaseURL: config.BaseURL})
 	case "azure-openai":

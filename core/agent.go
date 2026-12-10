@@ -41,22 +41,29 @@ type ToolSequenceStep struct {
 type ToolApprovalFunc func(context.Context, Tool, json.RawMessage) (bool, error)
 
 type AgentConfig struct {
-	Name               string
-	Model              string
-	Provider           providers.Provider
-	FallbackProviders  []providers.Provider
-	Fallbacks          []providers.FallbackConfig
-	RetryPolicy        providers.RetryPolicy
-	Instructions       string
-	Tools              []Tool
-	RequiredTools      []string
-	ToolSequence       []ToolSequenceStep
-	Skills             []Skill
-	OutputSchema       json.RawMessage
-	MaxSteps           uint32
-	MaxOutputTokens    uint32
-	Timeout            time.Duration
-	MaxParallelTools   uint32
+	Name              string
+	Model             string
+	Provider          providers.Provider
+	FallbackProviders []providers.Provider
+	Fallbacks         []providers.FallbackConfig
+	RetryPolicy       providers.RetryPolicy
+	Instructions      string
+	Tools             []Tool
+	RequiredTools     []string
+	ToolSequence      []ToolSequenceStep
+	Skills            []Skill
+	OutputSchema      json.RawMessage
+	MaxSteps          uint32
+	MaxOutputTokens   uint32
+	Timeout           time.Duration
+	MaxParallelTools  uint32
+	// MaxToolResultBytes caps each tool result kept in the transcript, which
+	// is resent on every later step. Zero means DefaultMaxToolResultBytes.
+	MaxToolResultBytes uint32
+	// MaxContextTokens, when set, bounds the estimated transcript size sent
+	// per step (about 4 bytes per token). Over the bound, the oldest tool
+	// results are replaced by a short stub; the latest results stay intact.
+	MaxContextTokens   uint32
 	MaxDelegationDepth uint32
 	Temperature        *float64
 	Stream             bool
@@ -101,6 +108,9 @@ type Event struct {
 func NewAgent(config AgentConfig) (*Agent, error) {
 	if config.Provider == nil || config.Model == "" || config.MaxSteps == 0 || config.MaxOutputTokens == 0 || config.Timeout <= 0 {
 		return nil, fmt.Errorf("%w: provider, model, max steps, output-token limit, and timeout are required", ErrInvalidAgent)
+	}
+	if config.MaxToolResultBytes == 0 {
+		config.MaxToolResultBytes = DefaultMaxToolResultBytes
 	}
 	if len(config.FallbackProviders) > 0 || len(config.Fallbacks) > 0 {
 		fallbacks := append([]providers.FallbackConfig(nil), config.Fallbacks...)
@@ -372,7 +382,11 @@ func (a *Agent) runCheckpointed(ctx context.Context, threadID, input string, his
 	if control != nil {
 		totalSteps, totalInputTokens, totalOutputTokens := control.totals()
 		result.Steps = totalSteps - baseSteps
-		result.Usage = providers.Usage{InputTokens: totalInputTokens - baseInputTokens, OutputTokens: totalOutputTokens - baseOutputTokens}
+		// ponytail: cache tokens cover this agent only, not delegated children.
+		result.Usage = providers.Usage{
+			InputTokens: totalInputTokens - baseInputTokens, OutputTokens: totalOutputTokens - baseOutputTokens,
+			CacheReadTokens: result.Usage.CacheReadTokens, CacheWriteTokens: result.Usage.CacheWriteTokens,
+		}
 	}
 	paused := runErr == nil && result.StopReason == StopAwaitingApproval
 	if runErr == nil && !paused && threadID != "" && a.config.Memory != nil {
@@ -527,6 +541,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			return a.fail(result, onEvent, fmt.Errorf("persist resumed tool results: %w", err))
 		}
 	}
+	structuredRetries := 0
 	sequenceProgress := uint32(0)
 	var sequenceOutputs []json.RawMessage
 	if checkpoint != nil {
@@ -620,6 +635,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		if outputBudgetRemaining == 0 {
 			return a.fail(result, onEvent, errors.New("run output-token budget exhausted"))
 		}
+		elideOldToolResults(messages, a.config.MaxContextTokens)
 		if checkpoint != nil {
 			checkpoint.Steps = result.Steps
 			checkpoint.Usage = result.Usage
@@ -650,6 +666,8 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			return a.fail(result, onEvent, err)
 		}
 		result.Usage.InputTokens += response.Usage.InputTokens
+		result.Usage.CacheReadTokens += response.Usage.CacheReadTokens
+		result.Usage.CacheWriteTokens += response.Usage.CacheWriteTokens
 		if control, ok := budgeted.Context().Value(runControlKey{}).(*runControl); ok {
 			if err := control.consumeUsage(response.Usage.InputTokens, response.Usage.OutputTokens); err != nil {
 				result.Usage.OutputTokens += response.Usage.OutputTokens
@@ -691,8 +709,20 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 				}
 				continue
 			}
-			if len(a.config.OutputSchema) > 0 && !json.Valid([]byte(response.Text)) {
-				return a.fail(result, onEvent, errors.New("provider returned invalid structured JSON"))
+			if len(a.config.OutputSchema) > 0 {
+				if problem := structuredOutputProblem(response.Text, a.config.OutputSchema); problem != "" {
+					if structuredRetries > 0 || result.Steps >= a.config.MaxSteps {
+						return a.fail(result, onEvent, fmt.Errorf("provider returned invalid structured output: %s", problem))
+					}
+					// One corrective turn: the model usually fixes a truncated or
+					// incomplete object when told exactly what was wrong.
+					structuredRetries++
+					messages = append(messages,
+						providers.Message{Role: "assistant", Content: response.Text},
+						providers.Message{Role: "user", Content: "Your answer is invalid: " + problem + ". Reply again with only the JSON object that matches the output schema."},
+					)
+					continue
+				}
 			}
 			result.Output = response.Text
 			if onEvent != nil {
@@ -733,9 +763,9 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			checkpoint.PendingToolCalls = nil
 			checkpoint.CompletedToolMessages = nil
 			checkpoint.ApprovalRequests = nil
-			if err := a.saveCheckpoint(budgeted.Context(), checkpoint); err != nil {
-				return a.fail(result, onEvent, fmt.Errorf("persist completed tools: %w", err))
-			}
+			// No save here: each tool result is already persisted, and the next
+			// step saves this state with the model response. A crash in between
+			// resumes from PendingToolCalls without re-running completed tools.
 		}
 		if len(missingAfterCalls) > 0 && noProgressRetries > 1 {
 			return a.fail(result, onEvent, fmt.Errorf("required tools remain missing after %d response(s) without progress: %s; used %d, maximum %d", noProgressRetries, strings.Join(missingAfterCalls, ", "), result.Steps, a.config.MaxSteps))

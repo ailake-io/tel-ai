@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tel-ai/tel/core/providers"
 )
@@ -23,9 +26,6 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 	}
 	var checkpointMu sync.Mutex
 	for _, call := range calls {
-		if _, ok := a.tools[call.Name]; !ok {
-			return nil, nil, fmt.Errorf("provider requested unknown tool %q", call.Name)
-		}
 		if call.ID == "" {
 			return nil, nil, fmt.Errorf("provider returned empty tool call ID for %q", call.Name)
 		}
@@ -87,8 +87,13 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 				return
 			}
 			defer func() { <-semaphore }()
-			tool := a.tools[invocation.Name]
+			tool, known := a.tools[invocation.Name]
 			var output json.RawMessage
+			if !known {
+				// Let the model recover from a misspelled or invented tool name
+				// instead of failing the run; MaxSteps still bounds retries.
+				output, _ = json.Marshal(map[string]string{"error": fmt.Sprintf("unknown tool %q; available tools: %s", invocation.Name, a.toolNames())})
+			}
 			preApproved := false
 			if tool.RequiresApproval {
 				var request ApprovalRequest
@@ -170,7 +175,7 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 					output, _ = json.Marshal(string(output))
 				}
 			}
-			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: string(output)}
+			message := providers.Message{Role: "tool", ToolCallID: invocation.ID, Content: truncateToolResult(output, a.config.MaxToolResultBytes)}
 			if checkpoint != nil {
 				checkpointMu.Lock()
 				if checkpoint.CompletedToolMessages == nil {
@@ -209,4 +214,103 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 		return nil, pending, nil
 	}
 	return messages, nil, nil
+}
+
+// DefaultMaxToolResultBytes bounds a tool result when AgentConfig leaves it unset.
+const DefaultMaxToolResultBytes = 32 << 10
+
+// truncateToolResult keeps oversized results valid JSON and tells the model
+// how much was cut, so it can ask for a narrower query instead of guessing.
+func truncateToolResult(output []byte, limit uint32) string {
+	if limit == 0 || len(output) <= int(limit) {
+		return string(output)
+	}
+	cut := int(limit)
+	for cut > 0 && !utf8.RuneStart(output[cut]) {
+		cut--
+	}
+	encoded, _ := json.Marshal(map[string]any{
+		"truncated":     true,
+		"omitted_bytes": len(output) - cut,
+		"content":       string(output[:cut]),
+		"hint":          "result too large; request a narrower or paginated result",
+	})
+	return string(encoded)
+}
+
+const elidedToolResultPrefix = `{"elided":true`
+
+// elideOldToolResults replaces the oldest tool results with a stub until the
+// transcript fits maxTokens. Results after the last assistant turn are never
+// touched. Elision only grows, so the cached prompt prefix changes only when
+// the budget is crossed.
+// ponytail: bytes/4 token estimate; use the provider tokenizer if it misleads.
+func elideOldToolResults(messages []providers.Message, maxTokens uint32) {
+	if maxTokens == 0 {
+		return
+	}
+	size, lastAssistant := 0, -1
+	for i, message := range messages {
+		size += len(message.Content)
+		for _, call := range message.ToolCalls {
+			size += len(call.Arguments)
+		}
+		if message.Role == "assistant" {
+			lastAssistant = i
+		}
+	}
+	budget := int(maxTokens) * 4
+	for i := 0; i < lastAssistant && size > budget; i++ {
+		message := &messages[i]
+		if message.Role != "tool" || strings.HasPrefix(message.Content, elidedToolResultPrefix) {
+			continue
+		}
+		stub := fmt.Sprintf(`%s,"original_bytes":%d,"note":"older result removed to save context; call the tool again if needed"}`, elidedToolResultPrefix, len(message.Content))
+		if len(stub) >= len(message.Content) {
+			continue
+		}
+		size -= len(message.Content) - len(stub)
+		message.Content = stub
+	}
+}
+
+// structuredOutputProblem returns why text does not satisfy the output
+// schema, or "" when it does. Providers enforce the schema natively; this
+// catches what still slips through: invalid JSON and missing required keys.
+// ponytail: top-level type/required only; add a JSON Schema validator if
+// nested violations show up in practice.
+func structuredOutputProblem(text string, schema json.RawMessage) string {
+	if !json.Valid([]byte(text)) {
+		return "the reply is not valid JSON"
+	}
+	var spec struct {
+		Type     string   `json:"type"`
+		Required []string `json:"required"`
+	}
+	if json.Unmarshal(schema, &spec) != nil || spec.Type != "object" {
+		return ""
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal([]byte(text), &object) != nil {
+		return "the reply must be a JSON object"
+	}
+	var missing []string
+	for _, key := range spec.Required {
+		if _, ok := object[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return "missing required field(s): " + strings.Join(missing, ", ")
+	}
+	return ""
+}
+
+func (a *Agent) toolNames() string {
+	names := make([]string, 0, len(a.tools))
+	for name := range a.tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
 }

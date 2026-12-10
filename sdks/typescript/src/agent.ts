@@ -65,6 +65,10 @@ export interface AgentConfig<TOutput extends z.ZodType = z.ZodType> {
   maxOutputTokens?: number;
   timeout?: number;
   maxParallelTools?: number;
+  /** Cap each tool result kept in the transcript; the Engine defaults to 32 KiB. */
+  maxToolResultBytes?: number;
+  /** Estimated transcript bound; older tool results are elided above it. */
+  maxContextTokens?: number;
   stream?: boolean;
   maxDelegationDepth?: number;
   skills?: Skill[];
@@ -153,6 +157,12 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
     ) {
       throw new Error('maxSteps, maxOutputTokens, maxParallelTools, and timeout must be positive');
     }
+    if (config.maxToolResultBytes !== undefined && !(Number.isInteger(config.maxToolResultBytes) && config.maxToolResultBytes > 0)) {
+      throw new Error('maxToolResultBytes must be a positive integer');
+    }
+    if (config.maxContextTokens !== undefined && !(Number.isInteger(config.maxContextTokens) && config.maxContextTokens > 0)) {
+      throw new Error('maxContextTokens must be a positive integer');
+    }
     if (config.approvalTimeoutMs !== undefined && !(Number.isFinite(config.approvalTimeoutMs) && config.approvalTimeoutMs > 0)) {
       throw new Error('approvalTimeoutMs must be positive');
     }
@@ -231,6 +241,8 @@ export class Agent<TOutput extends z.ZodType = z.ZodType> {
       max_output_tokens: maxOutputTokens,
       timeout_millis: Math.max(1, Math.trunc(this.config.timeout! * 1000)),
       max_parallel_tools: this.config.maxParallelTools,
+      ...(this.config.maxToolResultBytes === undefined ? {} : { max_tool_result_bytes: this.config.maxToolResultBytes }),
+      ...(this.config.maxContextTokens === undefined ? {} : { max_context_tokens: this.config.maxContextTokens }),
       max_delegation_depth: runtime.maxDelegationDepth ?? this.config.maxDelegationDepth,
       delegation_depth: runtime.delegationDepth ?? 0,
       max_retries: this.config.maxRetries,

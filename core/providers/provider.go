@@ -55,11 +55,18 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments json.RawMessage
+	// Signature is opaque provider state that must be sent back with the
+	// call on the next turn (Gemini thought signatures).
+	Signature string `json:",omitempty"`
 }
 
 type Usage struct {
 	InputTokens  uint32 `json:"input_tokens"`
 	OutputTokens uint32 `json:"output_tokens"`
+	// Prompt-cache accounting, when the provider reports it. InputTokens
+	// excludes these for providers (Anthropic, Bedrock) that bill them apart.
+	CacheReadTokens  uint32 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens uint32 `json:"cache_write_tokens,omitempty"`
 }
 
 type Response struct {
