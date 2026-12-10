@@ -60,6 +60,10 @@ type AgentConfig struct {
 	// MaxToolResultBytes caps each tool result kept in the transcript, which
 	// is resent on every later step. Zero means DefaultMaxToolResultBytes.
 	MaxToolResultBytes uint32
+	// MaxContextTokens, when set, bounds the estimated transcript size sent
+	// per step (about 4 bytes per token). Over the bound, the oldest tool
+	// results are replaced by a short stub; the latest results stay intact.
+	MaxContextTokens   uint32
 	MaxDelegationDepth uint32
 	Temperature        *float64
 	Stream             bool
@@ -630,6 +634,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 		if outputBudgetRemaining == 0 {
 			return a.fail(result, onEvent, errors.New("run output-token budget exhausted"))
 		}
+		elideOldToolResults(messages, a.config.MaxContextTokens)
 		if checkpoint != nil {
 			checkpoint.Steps = result.Steps
 			checkpoint.Usage = result.Usage

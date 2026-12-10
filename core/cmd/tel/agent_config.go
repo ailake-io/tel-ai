@@ -32,6 +32,7 @@ type agentFileConfig struct {
 	TimeoutMillis      uint32            `json:"timeout_millis,omitempty" yaml:"timeout_millis,omitempty"`
 	MaxParallelTools   uint32            `json:"max_parallel_tools,omitempty" yaml:"max_parallel_tools,omitempty"`
 	MaxToolResultBytes uint32            `json:"max_tool_result_bytes,omitempty" yaml:"max_tool_result_bytes,omitempty"`
+	MaxContextTokens   uint32            `json:"max_context_tokens,omitempty" yaml:"max_context_tokens,omitempty"`
 	MaxRetries         uint32            `json:"max_retries,omitempty" yaml:"max_retries,omitempty"`
 	RetryInitialMillis uint32            `json:"retry_initial_millis,omitempty" yaml:"retry_initial_millis,omitempty"`
 	RetryMaxMillis     uint32            `json:"retry_max_millis,omitempty" yaml:"retry_max_millis,omitempty"`
@@ -146,7 +147,7 @@ func runConfiguredAgent(args []string) error {
 		Name: config.Name, Model: config.Model, Provider: provider, Instructions: config.Instructions,
 		MaxSteps: config.MaxSteps, MaxOutputTokens: config.MaxOutputTokens,
 		Timeout:          time.Duration(config.TimeoutMillis) * time.Millisecond,
-		MaxParallelTools: config.MaxParallelTools, MaxToolResultBytes: config.MaxToolResultBytes, Stream: config.Stream,
+		MaxParallelTools: config.MaxParallelTools, MaxToolResultBytes: config.MaxToolResultBytes, MaxContextTokens: config.MaxContextTokens, Stream: config.Stream,
 		Temperature: config.Temperature, OutputSchema: json.RawMessage(config.OutputSchema),
 		RetryPolicy: providers.RetryPolicy{
 			MaxAttempts:    config.MaxRetries + 1,

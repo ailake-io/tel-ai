@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -232,4 +233,40 @@ func truncateToolResult(output []byte, limit uint32) string {
 		"hint":          "result too large; request a narrower or paginated result",
 	})
 	return string(encoded)
+}
+
+const elidedToolResultPrefix = `{"elided":true`
+
+// elideOldToolResults replaces the oldest tool results with a stub until the
+// transcript fits maxTokens. Results after the last assistant turn are never
+// touched. Elision only grows, so the cached prompt prefix changes only when
+// the budget is crossed.
+// ponytail: bytes/4 token estimate; use the provider tokenizer if it misleads.
+func elideOldToolResults(messages []providers.Message, maxTokens uint32) {
+	if maxTokens == 0 {
+		return
+	}
+	size, lastAssistant := 0, -1
+	for i, message := range messages {
+		size += len(message.Content)
+		for _, call := range message.ToolCalls {
+			size += len(call.Arguments)
+		}
+		if message.Role == "assistant" {
+			lastAssistant = i
+		}
+	}
+	budget := int(maxTokens) * 4
+	for i := 0; i < lastAssistant && size > budget; i++ {
+		message := &messages[i]
+		if message.Role != "tool" || strings.HasPrefix(message.Content, elidedToolResultPrefix) {
+			continue
+		}
+		stub := fmt.Sprintf(`%s,"original_bytes":%d,"note":"older result removed to save context; call the tool again if needed"}`, elidedToolResultPrefix, len(message.Content))
+		if len(stub) >= len(message.Content) {
+			continue
+		}
+		size -= len(message.Content) - len(stub)
+		message.Content = stub
+	}
 }

@@ -33,6 +33,7 @@ type stdioRunRequest struct {
 	TimeoutMillis      uint32                    `json:"timeout_millis"`
 	MaxParallelTools   uint32                    `json:"max_parallel_tools"`
 	MaxToolResultBytes uint32                    `json:"max_tool_result_bytes,omitempty"`
+	MaxContextTokens   uint32                    `json:"max_context_tokens,omitempty"`
 	MaxDelegationDepth uint32                    `json:"max_delegation_depth,omitempty"`
 	DelegationDepth    uint32                    `json:"delegation_depth,omitempty"`
 	MaxRetries         uint32                    `json:"max_retries,omitempty"`
@@ -171,7 +172,7 @@ func runStdio() error {
 		RequiredTools: request.RequiredTools, ToolSequence: request.ToolSequence,
 		OutputSchema: request.OutputSchema, MaxSteps: request.MaxSteps,
 		MaxOutputTokens: request.MaxOutputTokens, Timeout: time.Duration(request.TimeoutMillis) * time.Millisecond,
-		MaxParallelTools: request.MaxParallelTools, MaxToolResultBytes: request.MaxToolResultBytes, MaxDelegationDepth: request.MaxDelegationDepth,
+		MaxParallelTools: request.MaxParallelTools, MaxToolResultBytes: request.MaxToolResultBytes, MaxContextTokens: request.MaxContextTokens, MaxDelegationDepth: request.MaxDelegationDepth,
 		RetryPolicy: providers.RetryPolicy{
 			MaxAttempts:    request.MaxRetries + 1,
 			InitialBackoff: time.Duration(request.RetryInitialMillis) * time.Millisecond,

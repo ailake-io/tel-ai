@@ -57,3 +57,31 @@ func TestAgentTruncatesLargeToolResultInTranscript(t *testing.T) {
 		t.Fatalf("tool result not truncated: %d bytes", len(tool.Content))
 	}
 }
+
+func TestElideOldToolResultsKeepsLatestStep(t *testing.T) {
+	big := strings.Repeat("a", 4000)
+	messages := []providers.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "q"},
+		{Role: "assistant", ToolCalls: []providers.ToolCall{{ID: "1", Name: "t"}}},
+		{Role: "tool", ToolCallID: "1", Content: big},
+		{Role: "assistant", ToolCalls: []providers.ToolCall{{ID: "2", Name: "t"}}},
+		{Role: "tool", ToolCallID: "2", Content: big},
+	}
+	elideOldToolResults(messages, 0)
+	if messages[3].Content != big {
+		t.Fatal("elided with budget disabled")
+	}
+	elideOldToolResults(messages, 1500)
+	if !strings.HasPrefix(messages[3].Content, elidedToolResultPrefix) || !json.Valid([]byte(messages[3].Content)) {
+		t.Fatalf("old result not elided: %.60s", messages[3].Content)
+	}
+	if messages[5].Content != big {
+		t.Fatal("latest tool result must stay intact")
+	}
+	stub := messages[3].Content
+	elideOldToolResults(messages, 1500)
+	if messages[3].Content != stub {
+		t.Fatal("elision must be stable across steps")
+	}
+}
