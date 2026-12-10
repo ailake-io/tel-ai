@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +26,6 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 	}
 	var checkpointMu sync.Mutex
 	for _, call := range calls {
-		if _, ok := a.tools[call.Name]; !ok {
-			return nil, nil, fmt.Errorf("provider requested unknown tool %q", call.Name)
-		}
 		if call.ID == "" {
 			return nil, nil, fmt.Errorf("provider returned empty tool call ID for %q", call.Name)
 		}
@@ -89,8 +87,13 @@ func (a *Agent) executeTools(ctx context.Context, runID string, step uint32, cal
 				return
 			}
 			defer func() { <-semaphore }()
-			tool := a.tools[invocation.Name]
+			tool, known := a.tools[invocation.Name]
 			var output json.RawMessage
+			if !known {
+				// Let the model recover from a misspelled or invented tool name
+				// instead of failing the run; MaxSteps still bounds retries.
+				output, _ = json.Marshal(map[string]string{"error": fmt.Sprintf("unknown tool %q; available tools: %s", invocation.Name, a.toolNames())})
+			}
 			preApproved := false
 			if tool.RequiresApproval {
 				var request ApprovalRequest
@@ -269,4 +272,45 @@ func elideOldToolResults(messages []providers.Message, maxTokens uint32) {
 		size -= len(message.Content) - len(stub)
 		message.Content = stub
 	}
+}
+
+// structuredOutputProblem returns why text does not satisfy the output
+// schema, or "" when it does. Providers enforce the schema natively; this
+// catches what still slips through: invalid JSON and missing required keys.
+// ponytail: top-level type/required only; add a JSON Schema validator if
+// nested violations show up in practice.
+func structuredOutputProblem(text string, schema json.RawMessage) string {
+	if !json.Valid([]byte(text)) {
+		return "the reply is not valid JSON"
+	}
+	var spec struct {
+		Type     string   `json:"type"`
+		Required []string `json:"required"`
+	}
+	if json.Unmarshal(schema, &spec) != nil || spec.Type != "object" {
+		return ""
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal([]byte(text), &object) != nil {
+		return "the reply must be a JSON object"
+	}
+	var missing []string
+	for _, key := range spec.Required {
+		if _, ok := object[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return "missing required field(s): " + strings.Join(missing, ", ")
+	}
+	return ""
+}
+
+func (a *Agent) toolNames() string {
+	names := make([]string, 0, len(a.tools))
+	for name := range a.tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
 }

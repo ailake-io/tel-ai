@@ -541,6 +541,7 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 			return a.fail(result, onEvent, fmt.Errorf("persist resumed tool results: %w", err))
 		}
 	}
+	structuredRetries := 0
 	sequenceProgress := uint32(0)
 	var sequenceOutputs []json.RawMessage
 	if checkpoint != nil {
@@ -708,8 +709,20 @@ func (a *Agent) run(ctx context.Context, input string, history []ConversationMes
 				}
 				continue
 			}
-			if len(a.config.OutputSchema) > 0 && !json.Valid([]byte(response.Text)) {
-				return a.fail(result, onEvent, errors.New("provider returned invalid structured JSON"))
+			if len(a.config.OutputSchema) > 0 {
+				if problem := structuredOutputProblem(response.Text, a.config.OutputSchema); problem != "" {
+					if structuredRetries > 0 || result.Steps >= a.config.MaxSteps {
+						return a.fail(result, onEvent, fmt.Errorf("provider returned invalid structured output: %s", problem))
+					}
+					// One corrective turn: the model usually fixes a truncated or
+					// incomplete object when told exactly what was wrong.
+					structuredRetries++
+					messages = append(messages,
+						providers.Message{Role: "assistant", Content: response.Text},
+						providers.Message{Role: "user", Content: "Your answer is invalid: " + problem + ". Reply again with only the JSON object that matches the output schema."},
+					)
+					continue
+				}
 			}
 			result.Output = response.Text
 			if onEvent != nil {
