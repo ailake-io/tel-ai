@@ -661,3 +661,23 @@ func TestWorkflowCrashChild(t *testing.T) {
 	// Exit after claim without committing or releasing the lease, as a crashed worker does.
 	os.Exit(73)
 }
+
+func TestPostgresDurableApproval(t *testing.T) {
+	store := testPostgresStore(t)
+	f := newApprovalFixture(t, 0, pauseStep(), textResponse("done"))
+	agent := f.newAgent(t, 0, store)
+	paused, err := agent.Run(context.Background(), "go", nil)
+	if err != nil || paused.StopReason != StopAwaitingApproval || len(paused.PendingApprovals) != 1 {
+		t.Fatalf("paused=%+v err=%v", paused, err)
+	}
+	if err := DecideToolApproval(store, paused.RunID, "d1", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := DecideToolApproval(store, paused.RunID, "d1", false, "late"); err == nil {
+		t.Fatal("second decision must fail")
+	}
+	final, err := agent.Resume(context.Background(), paused.RunID, nil)
+	if err != nil || final.Output != "done" || f.deletes.Load() != 1 {
+		t.Fatalf("final=%+v err=%v deletes=%d", final, err, f.deletes.Load())
+	}
+}
